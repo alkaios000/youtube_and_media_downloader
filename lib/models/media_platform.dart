@@ -335,9 +335,11 @@ class UrlParser {
         );
 
       case MediaPlatform.instagram:
-        if (lowerPath.contains('/reel/') ||
-            lowerPath.contains('/reels/') ||
-            lowerPath.contains('/share/reel/')) {
+        final isSingleReel = lowerPath.contains('/reel/') ||
+            lowerPath.contains('/share/reel/') ||
+            RegExp(r'/reels/[a-z0-9_-]{5,30}', caseSensitive: false)
+                .hasMatch(lowerPath);
+        if (isSingleReel) {
           return LinkDetection(
             cleanUrl: url,
             platform: platform,

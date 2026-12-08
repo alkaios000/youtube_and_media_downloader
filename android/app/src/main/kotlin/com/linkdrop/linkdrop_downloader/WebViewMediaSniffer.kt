@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
@@ -12,6 +13,7 @@ import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -25,6 +27,7 @@ import android.widget.TextView
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import org.json.JSONArray
 import org.json.JSONObject
 
 class WebViewMediaSniffer(private val context: Context) {
@@ -285,29 +288,42 @@ class WebViewMediaSniffer(private val context: Context) {
 
     /**
      * Loads a social media profile (TikTok, Instagram, X, Facebook) in Android Chromium WebView,
-     * scrolls down to collect ALL video/reel/post links from rendered DOM + hydration JSON
-     * (and TikTok's own `itemList` network hydration), without any artificial count limit.
+     * taps live fetch/XHR JSON responses (X `UserMedia`/`UserTweets` GraphQL & Instagram
+     * `feed/user`/`graphql`) + scrolls down to collect ALL photos, multi-photo carousels,
+     * GIFs, Reels, and videos without any artificial count limit.
      */
-    @SuppressLint("SetJavaScriptEnabled")
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     fun sniffProfileItems(
         activity: Activity,
         url: String,
         platform: String,
-        timeoutMs: Long = 28000L,
+        timeoutMs: Long = 38000L,
         onResult: (Map<String, Any?>) -> Unit,
         onError: (String, String) -> Unit,
     ) {
         mainHandler.post {
             val finished = AtomicBoolean(false)
             val collectedById = Collections.synchronizedMap(LinkedHashMap<String, Map<String, Any?>>())
-            var finalLoadedUrl = url
-            var creatorName = ""
+            val platLower = platform.lowercase()
+
+            // Normalize target profile URL:
+            // - X/Twitter -> open dedicated `/media` tab (all photos, GIFs, videos — no text-only clutter!)
+            // - Instagram -> open root `/<username>/` profile grid (all photos, carousels & reels!)
+            val initialUrl = normalizeProfileStartUrl(url, platLower)
+            val targetHandle = extractHandleFromProfileUrl(initialUrl, platLower)
+            var finalLoadedUrl = initialUrl
+            var creatorName = targetHandle
             var pageLoaded = false
+            var loginWallDetected = false
 
             val desktopUa =
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            val userAgent = if (platform.equals("tiktok", ignoreCase = true)) desktopUa else MOBILE_ANDROID_UA
+            val userAgent = if (platLower == "tiktok" || platLower == "x" || platLower == "instagram") {
+                desktopUa
+            } else {
+                MOBILE_ANDROID_UA
+            }
 
             val rootContainer = activity.window?.decorView as? ViewGroup
             val webView = try {
@@ -325,9 +341,45 @@ class WebViewMediaSniffer(private val context: Context) {
             }
             rootContainer?.addView(holder, ViewGroup.LayoutParams(1, 1))
 
+            fun mergeProfileEntry(entry: Map<String, Any?>) {
+                val id = entry["id"]?.toString()?.trim().orEmpty()
+                val itemUrl = entry["url"]?.toString()?.trim().orEmpty()
+                if (id.isEmpty() || !itemUrl.startsWith("http")) return
+                synchronized(collectedById) {
+                    val prev = collectedById[id]
+                    if (prev == null) {
+                        collectedById[id] = entry
+                        return
+                    }
+                    val prevMedia = (prev["mediaUrls"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
+                    val newMedia = (entry["mediaUrls"] as? List<*>)?.mapNotNull { it?.toString() }.orEmpty()
+                    val prevThumb = prev["thumbnail"]?.toString().orEmpty()
+                    val newThumb = entry["thumbnail"]?.toString().orEmpty()
+                    val prevTitle = prev["title"]?.toString().orEmpty()
+                    val newTitle = entry["title"]?.toString().orEmpty()
+                    val betterMedia = newMedia.size > prevMedia.size
+                    val betterThumb = prevThumb.isEmpty() && newThumb.isNotEmpty()
+                    val betterTitle = (prevTitle.isEmpty() || prevTitle.startsWith("Post X ") || prevTitle.startsWith("Instagram_")) &&
+                        newTitle.isNotEmpty() && !newTitle.startsWith("Post X ") && !newTitle.startsWith("Instagram_")
+                    if (betterMedia || betterThumb || betterTitle) {
+                        collectedById[id] = mapOf(
+                            "id" to id,
+                            "url" to itemUrl,
+                            "title" to (if (betterTitle || prevTitle.isEmpty()) newTitle else prevTitle),
+                            "thumbnail" to (if (newThumb.isNotEmpty()) newThumb else prevThumb),
+                            "badge" to (if (betterMedia || prev["badge"]?.toString().isNullOrEmpty()) entry["badge"] else prev["badge"]),
+                            "kind" to (if (betterMedia) entry["kind"] else (prev["kind"] ?: entry["kind"])),
+                            "author" to (entry["author"]?.toString()?.takeIf { it.isNotBlank() } ?: prev["author"] ?: creatorName),
+                            "mediaUrls" to (if (betterMedia) newMedia else prevMedia),
+                        )
+                    }
+                }
+            }
+
             fun cleanup() {
                 mainHandler.post {
                     runCatching {
+                        webView.removeJavascriptInterface("__adProfBridge")
                         webView.stopLoading()
                         webView.webViewClient = WebViewClient()
                         webView.webChromeClient = null
@@ -340,23 +392,40 @@ class WebViewMediaSniffer(private val context: Context) {
 
             fun completeNow() {
                 if (!finished.compareAndSet(false, true)) return
-                runCatching {
+                val cookies = runCatching {
                     CookieManager.getInstance().flush()
                     exportAllCookiesToNetscapeFile()
-                }
+                    collectCookieHeader(finalLoadedUrl, initialUrl, platLower)
+                }.getOrDefault("")
                 val itemsList = synchronized(collectedById) { collectedById.values.toList() }
                 cleanup()
                 if (itemsList.isEmpty()) {
-                    onError(
-                        "PROFILE_SNIFF_EMPTY",
-                        "Tidak menemukan daftar video/reel dari profil $platform. Coba Login Browser $platform di Pengaturan lalu ulangi.",
-                    )
+                    if (loginWallDetected) {
+                        onResult(
+                            mapOf(
+                                "finalUrl" to finalLoadedUrl,
+                                "creator" to creatorName,
+                                "items" to emptyList<Map<String, Any?>>(),
+                                "cookies" to cookies,
+                                "userAgent" to userAgent,
+                                "loginRequired" to true,
+                            ),
+                        )
+                    } else {
+                        onError(
+                            "PROFILE_SNIFF_EMPTY",
+                            "Tidak menemukan media dari profil $platform. Coba Login Browser $platform di Pengaturan lalu ulangi.",
+                        )
+                    }
                 } else {
                     onResult(
                         mapOf(
                             "finalUrl" to finalLoadedUrl,
                             "creator" to creatorName,
                             "items" to itemsList,
+                            "cookies" to cookies,
+                            "userAgent" to userAgent,
+                            "loginRequired" to false,
                         ),
                     )
                 }
@@ -371,7 +440,8 @@ class WebViewMediaSniffer(private val context: Context) {
                     javaScriptEnabled = true
                     domStorageEnabled = true
                     databaseEnabled = true
-                    loadsImagesAutomatically = false
+                    // Load thumbnails cleanly for X & Instagram grids; keep lightweight for TikTok
+                    loadsImagesAutomatically = (platLower == "x" || platLower == "instagram")
                     mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     userAgentString = userAgent
                     cacheMode = WebSettings.LOAD_DEFAULT
@@ -379,6 +449,35 @@ class WebViewMediaSniffer(private val context: Context) {
                     loadWithOverviewMode = true
                 }
 
+                // Live JSON bridge: captures X UserMedia/UserTweets GraphQL & IG feed/graphql responses
+                webView.addJavascriptInterface(
+                    object {
+                        @JavascriptInterface
+                        fun onApiJson(reqUrl: String?, body: String?) {
+                            if (finished.get() || body.isNullOrBlank()) return
+                            val u = reqUrl.orEmpty()
+                            runCatching {
+                                when (platLower) {
+                                    "x" -> parseXGraphQlJson(body, targetHandle).forEach { entry ->
+                                        val a = entry["author"]?.toString().orEmpty()
+                                        if (a.isNotEmpty() && creatorName.isEmpty()) creatorName = a
+                                        mergeProfileEntry(entry)
+                                    }
+                                    "instagram" -> parseInstagramApiJson(body, targetHandle).forEach { entry ->
+                                        val a = entry["author"]?.toString().orEmpty()
+                                        if (a.isNotEmpty() && creatorName.isEmpty()) creatorName = a
+                                        mergeProfileEntry(entry)
+                                    }
+                                }
+                            }.onFailure {
+                                Log.d(TAG, "Profile JSON parse skipped ($u): ${it.message}")
+                            }
+                        }
+                    },
+                    "__adProfBridge",
+                )
+
+                val networkTapJs = buildProfileNetworkTapJs(platLower)
                 webView.webChromeClient = WebChromeClient()
                 webView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
@@ -388,19 +487,52 @@ class WebViewMediaSniffer(private val context: Context) {
                         val target = request?.url?.toString() ?: return false
                         if (!target.startsWith("http://") && !target.startsWith("https://")) return true
                         finalLoadedUrl = target
+                        val lower = target.lowercase()
+                        if (lower.contains("/i/flow/login") ||
+                            lower.contains("/accounts/login") ||
+                            lower.contains("/login?redirect")
+                        ) {
+                            loginWallDetected = true
+                        }
                         return false
+                    }
+
+                    override fun onPageStarted(view: WebView?, startedUrl: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, startedUrl, favicon)
+                        if (!startedUrl.isNullOrBlank() && startedUrl.startsWith("http")) {
+                            finalLoadedUrl = startedUrl
+                            val lower = startedUrl.lowercase()
+                            if (lower.contains("/i/flow/login") ||
+                                lower.contains("/accounts/login")
+                            ) {
+                                loginWallDetected = true
+                            }
+                        }
+                        if (networkTapJs.isNotEmpty()) {
+                            view?.evaluateJavascript(networkTapJs, null)
+                        }
                     }
 
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                         super.onPageFinished(view, loadedUrl)
                         if (!loadedUrl.isNullOrBlank() && loadedUrl.startsWith("http")) {
                             finalLoadedUrl = loadedUrl
+                            val lower = loadedUrl.lowercase()
+                            if (lower.contains("/i/flow/login") ||
+                                lower.contains("/accounts/login")
+                            ) {
+                                loginWallDetected = true
+                            }
+                        }
+                        if (networkTapJs.isNotEmpty()) {
+                            view?.evaluateJavascript(networkTapJs, null)
                         }
                         pageLoaded = true
                     }
                 }
 
                 val startTime = System.currentTimeMillis()
+                val hardMaxTimeoutMs = maxOf(timeoutMs, 60000L)
                 var lastCount = 0
                 var stalePolls = 0
 
@@ -408,7 +540,15 @@ class WebViewMediaSniffer(private val context: Context) {
                     override fun run() {
                         if (finished.get()) return
                         val elapsed = System.currentTimeMillis() - startTime
-                        if (elapsed >= timeoutMs) {
+                        val currentNow = synchronized(collectedById) { collectedById.size }
+
+                        // Bail out quickly if redirected to login wall with 0 items
+                        if (loginWallDetected && currentNow == 0 && elapsed >= 4500L) {
+                            completeNow()
+                            return
+                        }
+                        // Allow extra scrolling up to hardMaxTimeoutMs while new items keep arriving
+                        if (elapsed >= hardMaxTimeoutMs || (elapsed >= timeoutMs && stalePolls >= 2)) {
                             completeNow()
                             return
                         }
@@ -417,7 +557,10 @@ class WebViewMediaSniffer(private val context: Context) {
                             return
                         }
 
-                        webView.evaluateJavascript(buildProfileExtractionJs(platform)) { rawJs ->
+                        if (networkTapJs.isNotEmpty()) {
+                            webView.evaluateJavascript(networkTapJs, null)
+                        }
+                        webView.evaluateJavascript(buildProfileExtractionJs(platLower, targetHandle)) { rawJs ->
                             if (finished.get()) return@evaluateJavascript
                             runCatching {
                                 if (!rawJs.isNullOrBlank() && rawJs != "null") {
@@ -427,6 +570,9 @@ class WebViewMediaSniffer(private val context: Context) {
                                         rawJs
                                     }
                                     val json = JSONObject(unquoted)
+                                    if (json.optBoolean("loginWall", false)) {
+                                        loginWallDetected = true
+                                    }
                                     val c = json.optString("creator", "").trim()
                                     if (c.isNotEmpty() && creatorName.isEmpty()) creatorName = c
 
@@ -434,24 +580,26 @@ class WebViewMediaSniffer(private val context: Context) {
                                     if (arr != null) {
                                         for (i in 0 until arr.length()) {
                                             val obj = arr.optJSONObject(i) ?: continue
-                                            val id = obj.optString("id", "").trim()
-                                            val itemUrl = obj.optString("url", "").trim()
-                                            if (id.isEmpty() || !itemUrl.startsWith("http")) continue
-                                            val entry = mapOf(
-                                                "id" to id,
-                                                "url" to itemUrl,
-                                                "title" to obj.optString("title", "").trim(),
-                                                "thumbnail" to obj.optString("thumbnail", "").trim(),
-                                                "badge" to obj.optString("badge", "").trim(),
-                                                "kind" to obj.optString("kind", "video").trim(),
-                                                "author" to obj.optString("author", creatorName).trim(),
-                                            )
-                                            synchronized(collectedById) {
-                                                val prev = collectedById[id]
-                                                if (prev == null || (prev["thumbnail"]?.toString().isNullOrEmpty() && entry["thumbnail"].toString().isNotEmpty())) {
-                                                    collectedById[id] = entry
+                                            val mediaArr = obj.optJSONArray("mediaUrls")
+                                            val mediaList = ArrayList<String>()
+                                            if (mediaArr != null) {
+                                                for (mi in 0 until mediaArr.length()) {
+                                                    val mu = mediaArr.optString(mi, "").trim()
+                                                    if (mu.startsWith("http")) mediaList.add(mu)
                                                 }
                                             }
+                                            mergeProfileEntry(
+                                                mapOf(
+                                                    "id" to obj.optString("id", "").trim(),
+                                                    "url" to obj.optString("url", "").trim(),
+                                                    "title" to obj.optString("title", "").trim(),
+                                                    "thumbnail" to obj.optString("thumbnail", "").trim(),
+                                                    "badge" to obj.optString("badge", "").trim(),
+                                                    "kind" to obj.optString("kind", "video").trim(),
+                                                    "author" to obj.optString("author", creatorName).trim(),
+                                                    "mediaUrls" to mediaList,
+                                                ),
+                                            )
                                         }
                                     }
                                 }
@@ -465,22 +613,24 @@ class WebViewMediaSniffer(private val context: Context) {
                                 stalePolls++
                             }
 
-                            // Stop once scrolling yields no more new items for 4 consecutive cycles (~4.8s)
+                            // Stop once scrolling yields no new items for 4 consecutive cycles (~5.2s)
                             if (currentCount > 0 && stalePolls >= 4) {
                                 completeNow()
+                            } else if (loginWallDetected && currentCount == 0 && elapsed >= 4500L) {
+                                completeNow()
                             } else {
-                                // Smoothly scroll down to trigger lazy-loading of remaining reels/posts
+                                // Smoothly scroll down to trigger lazy-loading of remaining photos/videos/reels
                                 webView.evaluateJavascript(
-                                    "window.scrollBy(0, Math.max(window.innerHeight * 2, 1600));",
+                                    "window.scrollBy(0, Math.max(window.innerHeight * 2, 1800));",
                                     null,
                                 )
-                                mainHandler.postDelayed(this, 1200L)
+                                mainHandler.postDelayed(this, 1300L)
                             }
                         }
                     }
                 }
 
-                webView.loadUrl(url)
+                webView.loadUrl(initialUrl)
                 mainHandler.postDelayed(poller, 1800L)
             } catch (t: Throwable) {
                 Log.e(TAG, "sniffProfileItems crashed", t)
@@ -492,35 +642,463 @@ class WebViewMediaSniffer(private val context: Context) {
         }
     }
 
-    private fun buildProfileExtractionJs(platform: String): String {
+    private fun normalizeProfileStartUrl(rawUrl: String, platLower: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return rawUrl
+        val segs = uri.pathSegments.filter { it.isNotBlank() }
+        if (platLower == "x") {
+            val handle = segs.firstOrNull()?.trimStart('@').orEmpty()
+            if (handle.isNotEmpty() && !handle.equals("i", true)) {
+                return "https://x.com/$handle/media"
+            }
+        } else if (platLower == "instagram") {
+            val handle = segs.firstOrNull()?.trimStart('@').orEmpty()
+            if (handle.isNotEmpty()) {
+                return "https://www.instagram.com/$handle/"
+            }
+        }
+        return rawUrl
+    }
+
+    private fun extractHandleFromProfileUrl(rawUrl: String, platLower: String): String {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return ""
+        val segs = uri.pathSegments.filter { it.isNotBlank() }
+        return when (platLower) {
+            "tiktok" -> segs.firstOrNull()?.trimStart('@').orEmpty()
+            "x", "instagram" -> segs.firstOrNull()?.trimStart('@').orEmpty()
+            else -> ""
+        }
+    }
+
+    private fun buildProfileNetworkTapJs(platLower: String): String {
+        if (platLower != "x" && platLower != "instagram") return ""
+        return """
+        (function() {
+          try {
+            if (window.__adProfTapInstalled) return;
+            window.__adProfTapInstalled = true;
+            var plat = '$platLower';
+            function shouldCapture(u) {
+              if (!u) return false;
+              var s = String(u).toLowerCase();
+              if (plat === 'x') {
+                return s.indexOf('/graphql/') !== -1 && (
+                  s.indexOf('usermedia') !== -1 ||
+                  s.indexOf('usertweets') !== -1 ||
+                  s.indexOf('searchtimeline') !== -1
+                );
+              }
+              if (plat === 'instagram') {
+                return s.indexOf('/api/v1/feed/user') !== -1 ||
+                  s.indexOf('web_profile_info') !== -1 ||
+                  s.indexOf('/graphql/query') !== -1 ||
+                  s.indexOf('/api/graphql') !== -1;
+              }
+              return false;
+            }
+            var origFetch = window.fetch;
+            if (origFetch) {
+              window.fetch = function(input, init) {
+                var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                var p = origFetch.apply(this, arguments);
+                if (shouldCapture(reqUrl)) {
+                  p.then(function(resp) {
+                    try {
+                      resp.clone().text().then(function(txt) {
+                        if (txt && txt.length > 20 && window.__adProfBridge) {
+                          window.__adProfBridge.onApiJson(reqUrl, txt);
+                        }
+                      }).catch(function(){});
+                    } catch(e) {}
+                  }).catch(function(){});
+                }
+                return p;
+              };
+            }
+            var origOpen = XMLHttpRequest.prototype.open;
+            var origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.open = function(method, url) {
+              this.__adUrl = url;
+              return origOpen.apply(this, arguments);
+            };
+            XMLHttpRequest.prototype.send = function() {
+              var xhr = this;
+              if (shouldCapture(xhr.__adUrl)) {
+                xhr.addEventListener('load', function() {
+                  try {
+                    if (xhr.responseText && xhr.responseText.length > 20 && window.__adProfBridge) {
+                      window.__adProfBridge.onApiJson(xhr.__adUrl, xhr.responseText);
+                    }
+                  } catch(e) {}
+                });
+              }
+              return origSend.apply(this, arguments);
+            };
+          } catch(e) {}
+        })();
+        """.trimIndent()
+    }
+
+    private fun upgradeTwitterImageToOrig(rawUrl: String): String {
+        if (!rawUrl.contains("pbs.twimg.com/media/", ignoreCase = true)) return rawUrl
+        return runCatching {
+            val uri = Uri.parse(rawUrl)
+            val ext = uri.getQueryParameter("format")
+                ?: uri.lastPathSegment?.substringAfterLast('.', "")?.takeIf { it.length in 3..4 }
+                ?: "jpg"
+            val cleanBase = rawUrl.substringBefore('?')
+            if (cleanBase.endsWith(".$ext", ignoreCase = true)) {
+                "$cleanBase?name=orig"
+            } else {
+                "$cleanBase?format=$ext&name=orig"
+            }
+        }.getOrDefault(rawUrl)
+    }
+
+    private fun parseXGraphQlJson(rawJson: String, fallbackHandle: String): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>()
+        val seenIds = HashSet<String>()
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return out
+
+        fun extractBestVideoUrl(mediaObj: JSONObject): String? {
+            val variants = mediaObj.optJSONObject("video_info")?.optJSONArray("variants") ?: return null
+            var bestUrl: String? = null
+            var bestBitrate = -1
+            for (i in 0 until variants.length()) {
+                val v = variants.optJSONObject(i) ?: continue
+                val ct = v.optString("content_type", "")
+                val u = v.optString("url", "")
+                if (!u.startsWith("http") || !ct.contains("mp4", ignoreCase = true)) continue
+                val br = v.optInt("bitrate", 0)
+                if (bestUrl == null || br >= bestBitrate) {
+                    bestBitrate = br
+                    bestUrl = u
+                }
+            }
+            return bestUrl
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 24) return
+            when (node) {
+                is JSONArray -> {
+                    for (i in 0 until node.length()) walk(node.opt(i), depth + 1)
+                }
+                is JSONObject -> {
+                    val legacy = node.optJSONObject("legacy")
+                    if (legacy != null) {
+                        val extEnt = legacy.optJSONObject("extended_entities") ?: legacy.optJSONObject("entities")
+                        val mediaArr = extEnt?.optJSONArray("media")
+                        val tweetId = node.optString("rest_id", "").ifBlank { legacy.optString("id_str", "") }
+                        if (tweetId.isNotBlank() && mediaArr != null && mediaArr.length() > 0 && seenIds.add(tweetId)) {
+                            val userRes = node.optJSONObject("core")
+                                ?.optJSONObject("user_results")
+                                ?.optJSONObject("result")
+                            val screenName = userRes?.optJSONObject("core")?.optString("screen_name", "")
+                                ?.takeIf { it.isNotBlank() }
+                                ?: userRes?.optJSONObject("legacy")?.optString("screen_name", "")
+                                    ?.takeIf { it.isNotBlank() }
+                                ?: fallbackHandle.ifBlank { "x" }
+
+                            val rawText = legacy.optString("full_text", "")
+                                .replace(Regex("https://t\\.co/\\S+"), "")
+                                .replace(Regex("\\s+"), " ")
+                                .trim()
+                            val mediaUrls = ArrayList<String>()
+                            var thumb = ""
+                            var photoCount = 0
+                            var videoCount = 0
+                            var gifCount = 0
+                            var durMs = 0
+
+                            for (mIdx in 0 until mediaArr.length()) {
+                                val m = mediaArr.optJSONObject(mIdx) ?: continue
+                                val mType = m.optString("type", "").lowercase()
+                                val mThumb = m.optString("media_url_https", "")
+                                if (thumb.isEmpty() && mThumb.startsWith("http")) thumb = mThumb
+
+                                when (mType) {
+                                    "photo" -> {
+                                        if (mThumb.startsWith("http")) {
+                                            mediaUrls.add(upgradeTwitterImageToOrig(mThumb))
+                                            photoCount++
+                                        }
+                                    }
+                                    "video" -> {
+                                        val bestVid = extractBestVideoUrl(m)
+                                        if (bestVid != null) {
+                                            mediaUrls.add(bestVid)
+                                            videoCount++
+                                            val d = m.optJSONObject("video_info")?.optInt("duration_millis", 0) ?: 0
+                                            if (d > durMs) durMs = d
+                                        }
+                                    }
+                                    "animated_gif" -> {
+                                        val bestGif = extractBestVideoUrl(m)
+                                        if (bestGif != null) {
+                                            mediaUrls.add(bestGif)
+                                            gifCount++
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (mediaUrls.isNotEmpty()) {
+                                val hasVid = videoCount > 0 || gifCount > 0
+                                val badge = when {
+                                    photoCount > 0 && hasVid -> "${photoCount}F+${videoCount + gifCount}V"
+                                    gifCount > 0 && videoCount == 0 -> "GIF"
+                                    videoCount > 0 -> {
+                                        val sec = durMs / 1000
+                                        if (sec > 0) {
+                                            val mm = sec / 60
+                                            val ss = sec % 60
+                                            String.format("%d:%02d", mm, ss)
+                                        } else {
+                                            if (videoCount > 1) "$videoCount Video" else "Video"
+                                        }
+                                    }
+                                    photoCount > 1 -> "$photoCount Foto"
+                                    else -> "Foto"
+                                }
+                                out.add(
+                                    mapOf(
+                                        "id" to tweetId,
+                                        "url" to "https://x.com/$screenName/status/$tweetId",
+                                        "title" to (if (rawText.isNotEmpty()) rawText else "Post X @$screenName ($tweetId)"),
+                                        "thumbnail" to thumb,
+                                        "badge" to badge,
+                                        "kind" to (if (hasVid) "video" else "image"),
+                                        "author" to screenName,
+                                        "mediaUrls" to mediaUrls,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    val iter = node.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        if (k == "extensions" || k == "clientEventInfo") continue
+                        walk(node.opt(k), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
+        return out
+    }
+
+    private fun parseInstagramApiJson(rawJson: String, fallbackHandle: String): List<Map<String, Any?>> {
+        val out = ArrayList<Map<String, Any?>>()
+        val seenCodes = HashSet<String>()
+        val root = runCatching { JSONObject(rawJson) }.getOrNull() ?: return out
+
+        fun bestCandidate(imgObj: JSONObject?): String {
+            val cands = imgObj?.optJSONArray("candidates") ?: return ""
+            var best = ""
+            var bestArea = -1
+            for (i in 0 until cands.length()) {
+                val c = cands.optJSONObject(i) ?: continue
+                val u = c.optString("url", "")
+                if (!u.startsWith("http")) continue
+                val area = c.optInt("width", 0) * c.optInt("height", 0)
+                if (best.isEmpty() || area > bestArea) {
+                    bestArea = area
+                    best = u
+                }
+            }
+            return best
+        }
+
+        fun bestVideo(vArr: JSONArray?): String {
+            if (vArr == null) return ""
+            var best = ""
+            var bestW = -1
+            for (i in 0 until vArr.length()) {
+                val v = vArr.optJSONObject(i) ?: continue
+                val u = v.optString("url", "")
+                if (!u.startsWith("http")) continue
+                val w = v.optInt("width", 0)
+                if (best.isEmpty() || w > bestW) {
+                    bestW = w
+                    best = u
+                }
+            }
+            return best
+        }
+
+        fun walk(node: Any?, depth: Int) {
+            if (node == null || depth > 22) return
+            when (node) {
+                is JSONArray -> {
+                    for (i in 0 until node.length()) walk(node.opt(i), depth + 1)
+                }
+                is JSONObject -> {
+                    // Format A: Instagram v1/xdt media item (`code` + `media_type` / `image_versions2` / `carousel_media`)
+                    val code = node.optString("code", "").ifBlank { node.optString("shortcode", "") }
+                    val hasV1Media = code.length in 5..30 && (
+                        node.has("media_type") ||
+                            node.has("carousel_media") ||
+                            node.has("image_versions2") ||
+                            node.has("display_url") ||
+                            node.has("edge_sidecar_to_children")
+                        )
+                    if (hasV1Media && seenCodes.add(code)) {
+                        val user = node.optJSONObject("user")?.optString("username", "")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: node.optJSONObject("owner")?.optString("username", "")
+                                ?.takeIf { it.isNotBlank() }
+                            ?: fallbackHandle.ifBlank { "Instagram" }
+                        val caption = node.optJSONObject("caption")?.optString("text", "")
+                            ?.trim().orEmpty().ifEmpty {
+                                node.optJSONObject("edge_media_to_caption")
+                                    ?.optJSONArray("edges")
+                                    ?.optJSONObject(0)
+                                    ?.optJSONObject("node")
+                                    ?.optString("text", "")
+                                    ?.trim().orEmpty()
+                            }
+
+                        val mediaUrls = ArrayList<String>()
+                        var thumb = bestCandidate(node.optJSONObject("image_versions2"))
+                            .ifEmpty { node.optString("display_url", "") }
+                            .ifEmpty { node.optString("thumbnail_src", "") }
+                        var photoCount = 0
+                        var videoCount = 0
+
+                        val carousel = node.optJSONArray("carousel_media")
+                        val sidecar = node.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+                        if (carousel != null && carousel.length() > 0) {
+                            for (ci in 0 until carousel.length()) {
+                                val slide = carousel.optJSONObject(ci) ?: continue
+                                val sv = bestVideo(slide.optJSONArray("video_versions"))
+                                val si = bestCandidate(slide.optJSONObject("image_versions2"))
+                                if (thumb.isEmpty() && si.isNotEmpty()) thumb = si
+                                if (sv.isNotEmpty()) {
+                                    mediaUrls.add(sv)
+                                    videoCount++
+                                } else if (si.isNotEmpty()) {
+                                    mediaUrls.add(si)
+                                    photoCount++
+                                }
+                            }
+                        } else if (sidecar != null && sidecar.length() > 0) {
+                            for (ci in 0 until sidecar.length()) {
+                                val sn = sidecar.optJSONObject(ci)?.optJSONObject("node") ?: continue
+                                val sv = sn.optString("video_url", "")
+                                val si = sn.optString("display_url", "")
+                                if (thumb.isEmpty() && si.isNotEmpty()) thumb = si
+                                if (sn.optBoolean("is_video", false) && sv.startsWith("http")) {
+                                    mediaUrls.add(sv)
+                                    videoCount++
+                                } else if (si.startsWith("http")) {
+                                    mediaUrls.add(si)
+                                    photoCount++
+                                }
+                            }
+                        } else {
+                            val vUrl = bestVideo(node.optJSONArray("video_versions"))
+                                .ifEmpty { node.optString("video_url", "") }
+                            val isVid = node.optInt("media_type", 0) == 2 ||
+                                node.optBoolean("is_video", false) ||
+                                vUrl.startsWith("http")
+                            if (isVid) {
+                                if (vUrl.startsWith("http")) mediaUrls.add(vUrl)
+                                videoCount++
+                            } else if (thumb.startsWith("http")) {
+                                mediaUrls.add(thumb)
+                                photoCount++
+                            }
+                        }
+
+                        val isReel = node.optString("product_type", "").equals("clips", true) ||
+                            (videoCount > 0 && photoCount == 0 && carousel == null && sidecar == null)
+                        val postPath = if (isReel) "reel" else "p"
+                        val totalSlides = photoCount + videoCount
+                        val badge = when {
+                            totalSlides > 1 -> "$totalSlides Slide"
+                            isReel -> "Reel"
+                            videoCount > 0 -> "Video"
+                            else -> "Foto"
+                        }
+                        if (thumb.startsWith("http") || mediaUrls.isNotEmpty()) {
+                            out.add(
+                                mapOf(
+                                    "id" to code,
+                                    "url" to "https://www.instagram.com/$postPath/$code/",
+                                    "title" to (if (caption.isNotEmpty()) caption else "Instagram_$code"),
+                                    "thumbnail" to thumb,
+                                    "badge" to badge,
+                                    "kind" to (if (videoCount > 0 && photoCount == 0) "video" else "image"),
+                                    "author" to user,
+                                    "mediaUrls" to mediaUrls,
+                                ),
+                            )
+                        }
+                    }
+
+                    val iter = node.keys()
+                    while (iter.hasNext()) {
+                        val k = iter.next()
+                        if (k == "extensions" || k == "rsrcMap" || k == "styles") continue
+                        walk(node.opt(k), depth + 1)
+                    }
+                }
+            }
+        }
+
+        walk(root, 0)
+        return out
+    }
+
+    private fun buildProfileExtractionJs(platform: String, handleHint: String): String {
         val platLower = platform.lowercase()
+        val safeHint = handleHint.replace("'", "")
         return """
         (function() {
           try {
             var platform = '$platLower';
-            var creator = '';
+            var creator = '$safeHint';
             var byId = {};
+            var loginWall = false;
 
-            function addItem(id, url, title, thumb, badge, kind, author) {
+            var locLower = (location.href || '').toLowerCase();
+            if (locLower.indexOf('/i/flow/login') !== -1 || locLower.indexOf('/accounts/login') !== -1) {
+              loginWall = true;
+            }
+
+            function addItem(id, url, title, thumb, badge, kind, author, mediaUrls) {
               if (!id || !url) return;
-              if (!byId[id] || (!byId[id].thumbnail && thumb)) {
+              var mArr = Array.isArray(mediaUrls) ? mediaUrls.filter(function(u){ return u && u.indexOf('http') === 0; }) : [];
+              var prev = byId[id];
+              if (!prev || (!prev.thumbnail && thumb) || (mArr.length > (prev.mediaUrls ? prev.mediaUrls.length : 0))) {
                 byId[id] = {
                   id: String(id),
                   url: String(url),
                   title: String(title || ''),
-                  thumbnail: String(thumb || ''),
-                  badge: String(badge || ''),
+                  thumbnail: String(thumb || (prev ? prev.thumbnail : '') || ''),
+                  badge: String(badge || (prev ? prev.badge : '') || ''),
                   kind: String(kind || 'video'),
-                  author: String(author || creator || '')
+                  author: String(author || creator || ''),
+                  mediaUrls: mArr.length > 0 ? mArr : (prev ? prev.mediaUrls : [])
                 };
               }
+            }
+
+            function upgradeXImg(src) {
+              if (!src || src.indexOf('pbs.twimg.com/media/') === -1) return src;
+              var base = src.split('?')[0];
+              var fmtMatch = src.match(/[?&]format=([a-z0-9]+)/i);
+              var fmt = fmtMatch ? fmtMatch[1] : 'jpg';
+              if (base.toLowerCase().endsWith('.' + fmt.toLowerCase())) return base + '?name=orig';
+              return base + '?format=' + fmt + '&name=orig';
             }
 
             if (platform === 'tiktok') {
               var pathMatch = location.pathname.match(/\/@([^\/?#]+)/);
               if (pathMatch && pathMatch[1]) creator = pathMatch[1];
 
-              // 1. Parse TikTok hydration script (__UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE)
               try {
                 var el = document.getElementById('__UNIVERSAL_DATA_FOR_REHYDRATION__') || document.getElementById('SIGI_STATE');
                 if (el && el.textContent) {
@@ -539,7 +1117,7 @@ class WebViewMediaSniffer(private val context: Context) {
                       var itemUrl = 'https://www.tiktok.com/@' + uid + (isPhoto ? '/photo/' : '/video/') + node.id;
                       var thumb = (node.video && (node.video.cover || node.video.originCover || node.video.dynamicCover)) || '';
                       var dur = (node.video && node.video.duration) ? (node.video.duration + 's') : (isPhoto ? 'Foto' : 'Video');
-                      addItem(node.id, itemUrl, node.desc || ('TikTok_' + node.id), thumb, dur, isPhoto ? 'image' : 'video', uid);
+                      addItem(node.id, itemUrl, node.desc || ('TikTok_' + node.id), thumb, dur, isPhoto ? 'image' : 'video', uid, []);
                     }
                     var ks = Object.keys(node);
                     for (var k = 0; k < ks.length; k++) {
@@ -551,7 +1129,6 @@ class WebViewMediaSniffer(private val context: Context) {
                 }
               } catch (e) {}
 
-              // 2. Scan rendered DOM anchors for ALL loaded reels/videos/photos
               var anchors = document.querySelectorAll('a[href*="/video/"], a[href*="/photo/"]');
               for (var i = 0; i < anchors.length; i++) {
                 var a = anchors[i];
@@ -567,40 +1144,72 @@ class WebViewMediaSniffer(private val context: Context) {
                 var alt = (img && img.alt) || a.getAttribute('title') || a.innerText || ('TikTok_' + vidId);
                 alt = alt.replace(/\s+/g, ' ').trim();
                 var cleanHref = 'https://www.tiktok.com/@' + u + '/' + kindStr + '/' + vidId;
-                addItem(vidId, cleanHref, alt, thumb, kindStr === 'photo' ? 'Foto' : 'Video', kindStr === 'photo' ? 'image' : 'video', u);
+                addItem(vidId, cleanHref, alt, thumb, kindStr === 'photo' ? 'Foto' : 'Video', kindStr === 'photo' ? 'image' : 'video', u, []);
               }
             } else if (platform === 'instagram') {
               var igMatch = location.pathname.match(/^\/([^\/?#]+)/);
-              if (igMatch && igMatch[1]) creator = igMatch[1];
-              var igLinks = document.querySelectorAll('a[href*="/reel/"], a[href*="/p/"]');
+              if (igMatch && igMatch[1] && igMatch[1] !== 'accounts' && igMatch[1] !== 'p' && igMatch[1] !== 'reel') {
+                creator = igMatch[1];
+              }
+              // Forward any hydrated profile JSON blocks directly to Kotlin parser
+              if (!window.__adIgScriptsSent && window.__adProfBridge) {
+                window.__adIgScriptsSent = true;
+                var scripts = document.querySelectorAll('script[type="application/json"]');
+                for (var si = 0; si < scripts.length; si++) {
+                  var st = scripts[si].textContent || '';
+                  if (st.indexOf('xdt_api__v1__feed__user_timeline') !== -1 ||
+                      st.indexOf('edge_owner_to_timeline_media') !== -1 ||
+                      st.indexOf('carousel_media') !== -1) {
+                    try { window.__adProfBridge.onApiJson('dom_script_' + si, st); } catch(e) {}
+                  }
+                }
+              }
+              // DOM fallback for ALL grid posts (/p/ photos & carousels AND /reel/ videos)
+              var igLinks = document.querySelectorAll('a[href*="/p/"], a[href*="/reel/"]');
               for (var j = 0; j < igLinks.length; j++) {
                 var la = igLinks[j];
                 var hm = (la.href || '').match(/\/(reel|p)\/([A-Za-z0-9_-]{5,30})/);
                 if (!hm) continue;
+                var seg = hm[1];
                 var code = hm[2];
                 var im = la.querySelector('img');
                 var th = (im && (im.currentSrc || im.src)) || '';
                 var tit = (im && im.alt) || ('Instagram_' + code);
-                addItem(code, 'https://www.instagram.com/' + hm[1] + '/' + code + '/', tit, th, hm[1] === 'reel' ? 'Reel' : 'Post', 'video', creator);
+                var isCarouselSvg = !!la.querySelector('svg[aria-label*="Carousel"], svg[aria-label*="carousel"], svg[aria-label*="Slide"], svg[aria-label*="slide"]');
+                var isReel = seg === 'reel' || !!la.querySelector('svg[aria-label*="Reel"], svg[aria-label*="Clip"], svg[aria-label*="Video"]');
+                var badge = isReel ? 'Reel' : (isCarouselSvg ? 'Carousel' : 'Foto');
+                var kind = isReel ? 'video' : 'image';
+                addItem(code, 'https://www.instagram.com/' + seg + '/' + code + '/', tit, th, badge, kind, creator, []);
               }
             } else if (platform === 'x') {
+              // DOM fallback on x.com/<user>/media grid & tweets (captures thumbnails + original photo URLs!)
               var xLinks = document.querySelectorAll('a[href*="/status/"]');
               for (var x = 0; x < xLinks.length; x++) {
                 var xa = xLinks[x];
-                var xm = (xa.href || '').match(/\/([^\/?#]+)\/status\/(\d+)/);
+                var xm = (xa.href || '').match(/\/([^\/?#]+)\/status\/(\d+)(?:\/(photo|video)\/(\d+))?/);
                 if (!xm) continue;
-                if (!creator) creator = xm[1];
-                var xid = xm[2];
-                addItem(xid, 'https://x.com/' + xm[1] + '/status/' + xid, 'Post X ' + xid, '', 'Post', 'video', xm[1]);
+                var xUser = xm[1];
+                var xId = xm[2];
+                var xMediaSeg = xm[3] || '';
+                if (!creator && xUser !== 'i') creator = xUser;
+                var xImg = xa.querySelector('img[src*="pbs.twimg.com/media/"], img[src*="pbs.twimg.com/ext_tw_video_thumb/"], img[src*="pbs.twimg.com/amplify_video_thumb/"], img[src*="pbs.twimg.com/tweet_video_thumb/"]');
+                var rawThumb = (xImg && (xImg.currentSrc || xImg.src)) || '';
+                var isVidThumb = rawThumb.indexOf('video_thumb') !== -1 || xMediaSeg === 'video' || !!xa.querySelector('svg[aria-label*="Play"], [data-testid="videoPlayer"]');
+                var isMediaItem = rawThumb.length > 0 || xMediaSeg === 'photo' || xMediaSeg === 'video';
+                if (!isMediaItem) continue;
+                var mUrls = (!isVidThumb && rawThumb.indexOf('pbs.twimg.com/media/') !== -1) ? [upgradeXImg(rawThumb)] : [];
+                var xKind = isVidThumb ? 'video' : 'image';
+                var xBadge = isVidThumb ? 'Video' : 'Foto';
+                addItem(xId, 'https://x.com/' + xUser + '/status/' + xId, 'Post X @' + xUser + ' (' + xId + ')', rawThumb, xBadge, xKind, xUser, mUrls);
               }
             }
 
             var out = [];
             var ids = Object.keys(byId);
             for (var n = 0; n < ids.length; n++) out.push(byId[ids[n]]);
-            return JSON.stringify({ creator: creator, items: out });
+            return JSON.stringify({ creator: creator, items: out, loginWall: loginWall });
           } catch (err) {
-            return JSON.stringify({ creator: '', items: [] });
+            return JSON.stringify({ creator: '', items: [], loginWall: false });
           }
         })();
         """.trimIndent()
@@ -618,6 +1227,7 @@ class WebViewMediaSniffer(private val context: Context) {
                 "tiktok" -> "https://www.tiktok.com/login"
                 "facebook" -> "https://m.facebook.com/login/"
                 "pixiv" -> "https://accounts.pixiv.net/login"
+                "x", "twitter" -> "https://x.com/i/flow/login"
                 else -> "https://www.instagram.com/accounts/login/"
             }
             val label = when (platform.lowercase()) {
@@ -625,6 +1235,7 @@ class WebViewMediaSniffer(private val context: Context) {
                 "tiktok" -> "Login TikTok"
                 "facebook" -> "Login Facebook"
                 "pixiv" -> "Login Pixiv (R-18 & Member)"
+                "x", "twitter" -> "Login X (Twitter)"
                 else -> "Login Instagram"
             }
 
@@ -741,6 +1352,11 @@ class WebViewMediaSniffer(private val context: Context) {
                 val c = cm.getCookie("https://www.tiktok.com").orEmpty()
                 c.contains("sessionid=") || c.contains("sid_tt=") || c.contains("tt_chain_token=")
             }
+            "x", "twitter" -> {
+                val c = cm.getCookie("https://x.com").orEmpty() + "; " +
+                    cm.getCookie("https://twitter.com").orEmpty()
+                c.contains("auth_token=") || c.contains("twid=")
+            }
             else -> false
         }
     }
@@ -757,6 +1373,20 @@ class WebViewMediaSniffer(private val context: Context) {
                     url,
                 )
                 for (src in sources) {
+                    val raw = cm.getCookie(src).orEmpty()
+                    if (raw.isBlank()) continue
+                    for (pair in raw.split(";")) {
+                        val eq = pair.indexOf('=')
+                        if (eq <= 0) continue
+                        val k = pair.substring(0, eq).trim()
+                        val v = pair.substring(eq + 1).trim()
+                        if (k.isNotEmpty()) merged[k] = v
+                    }
+                }
+                merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            } else if (url.contains("x.com", ignoreCase = true) || url.contains("twitter.com", ignoreCase = true)) {
+                val merged = LinkedHashMap<String, String>()
+                for (src in listOf("https://x.com", "https://twitter.com", url)) {
                     val raw = cm.getCookie(src).orEmpty()
                     if (raw.isBlank()) continue
                     for (pair in raw.split(";")) {
@@ -794,6 +1424,7 @@ class WebViewMediaSniffer(private val context: Context) {
                 ".tiktok.com" to "https://www.tiktok.com",
                 ".youtube.com" to "https://www.youtube.com",
                 ".x.com" to "https://x.com",
+                ".twitter.com" to "https://x.com",
                 ".facebook.com" to "https://www.facebook.com",
                 ".pixiv.net" to "https://www.pixiv.net",
             )
@@ -840,6 +1471,10 @@ class WebViewMediaSniffer(private val context: Context) {
                 urls.add("https://m.facebook.com")
             }
             "pixiv" -> urls.add("https://www.pixiv.net")
+            "x", "twitter" -> {
+                urls.add("https://x.com")
+                urls.add("https://twitter.com")
+            }
         }
         for (u in urls) {
             val c = cm.getCookie(u).orEmpty().trim()

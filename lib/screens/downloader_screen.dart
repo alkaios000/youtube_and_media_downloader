@@ -507,7 +507,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         platform == MediaPlatform.tiktok ||
         platform == MediaPlatform.douyin ||
         platform == MediaPlatform.facebook ||
-        platform == MediaPlatform.pixiv;
+        platform == MediaPlatform.pixiv ||
+        platform == MediaPlatform.x;
   }
 
   String? _loginActionLabel(MediaPlatform? platform) {
@@ -522,6 +523,8 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
         return 'Login Browser Facebook';
       case MediaPlatform.pixiv:
         return 'Login Browser Pixiv';
+      case MediaPlatform.x:
+        return 'Login Browser X (Twitter)';
       default:
         return null;
     }

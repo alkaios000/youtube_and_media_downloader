@@ -1583,8 +1583,204 @@ class DirectExtractors {
   }
 
   // ===========================================================================
-  // X (TWITTER): Direct fallback for videos, GIFs, and multi-photo tweets
+  // X (TWITTER): Direct fallback for videos, GIFs, multi-photo tweets & public profiles
   // ===========================================================================
+
+  static String upgradeTwitterImageToOrig(String rawUrl) {
+    if (!rawUrl.toLowerCase().contains('pbs.twimg.com/media/')) return rawUrl;
+    try {
+      final uri = Uri.parse(rawUrl);
+      final qFmt = uri.queryParameters['format'];
+      final seg = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : '';
+      final ext = (qFmt != null && qFmt.isNotEmpty)
+          ? qFmt
+          : (seg.contains('.') ? seg.split('.').last : 'jpg');
+      final base = rawUrl.split('?').first;
+      if (base.toLowerCase().endsWith('.${ext.toLowerCase()}')) {
+        return '$base?name=orig';
+      }
+      return '$base?format=$ext&name=orig';
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
+  /// Extracts public profile media (photos, multi-photo tweets, GIFs & videos)
+  /// from X's syndication timeline without requiring login (used as fallback
+  /// when the user has not logged into X Browser yet).
+  Future<MediaInfo?> extractXProfilePublic(
+    String originalUrl,
+    String username,
+  ) async {
+    final handle = username.replaceFirst('@', '').trim();
+    if (handle.isEmpty) return null;
+    try {
+      final res = await _dio.get<String>(
+        'https://syndication.twitter.com/srv/timeline-profile/screen-name/$handle',
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: {
+            'User-Agent': _desktopChromeUa,
+            'Accept':
+                'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        ),
+      );
+      final html = res.data ?? '';
+      if (html.isEmpty) return null;
+      final m = RegExp(
+        r'<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>',
+        caseSensitive: false,
+      ).firstMatch(html);
+      if (m == null) return null;
+
+      final decoded = jsonDecode(m.group(1)!);
+      if (decoded is! Map) return null;
+      final entries =
+          decoded['props']?['pageProps']?['timeline']?['entries'] as List?;
+      if (entries == null || entries.isEmpty) return null;
+
+      final items = parseXSyndicationEntries(entries, fallbackHandle: handle);
+      if (items.isEmpty) return null;
+
+      final profileUrl = 'https://x.com/$handle';
+      return MediaInfo(
+        originalUrl: profileUrl,
+        platform: MediaPlatform.x,
+        title: 'Profil X @$handle (${items.length} media)',
+        author: handle,
+        thumbnailUrl: items
+            .map((e) => e.thumbnailUrl)
+            .whereType<String>()
+            .firstOrNull,
+        extractorLabel: 'X Profil Publik',
+        options: const [],
+        selectableItems: items,
+        isBulkProfile: true,
+        creatorProfileUrl: profileUrl,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Parses X syndication timeline entries into selectable media items
+  /// (photos at full `name=orig` resolution, multi-photo tweets, GIFs & MP4 videos).
+  static List<SelectableMediaItem> parseXSyndicationEntries(
+    List<dynamic> entries, {
+    required String fallbackHandle,
+  }) {
+    final items = <SelectableMediaItem>[];
+    final seenIds = <String>{};
+
+    for (final rawEntry in entries) {
+      if (rawEntry is! Map) continue;
+      final tweet = rawEntry['content']?['tweet'];
+      if (tweet is! Map) continue;
+
+      final tweetId = (tweet['id_str'] ?? tweet['id'])?.toString().trim() ?? '';
+      if (tweetId.isEmpty || !seenIds.add(tweetId)) continue;
+
+      final extEntities = tweet['extended_entities'] as Map? ??
+          tweet['entities'] as Map?;
+      final mediaList = extEntities?['media'] as List?;
+      if (mediaList == null || mediaList.isEmpty) continue;
+
+      final userMap = tweet['user'] as Map?;
+      final screenName =
+          (userMap?['screen_name']?.toString().trim().isNotEmpty == true)
+              ? userMap!['screen_name'].toString().trim()
+              : fallbackHandle;
+
+      final rawText = (tweet['full_text'] ?? tweet['text'])
+              ?.toString()
+              .replaceAll(RegExp(r'https://t\.co/\S+'), '')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .trim() ??
+          '';
+
+      final mediaUrls = <String>[];
+      String? thumb;
+      int photoCount = 0;
+      int videoCount = 0;
+      int gifCount = 0;
+      int durMs = 0;
+
+      for (final m in mediaList) {
+        if (m is! Map) continue;
+        final type = m['type']?.toString().toLowerCase() ?? '';
+        final mThumb = (m['media_url_https'] ?? m['media_url'])?.toString() ?? '';
+        if (thumb == null && mThumb.startsWith('http')) thumb = mThumb;
+
+        if (type == 'photo') {
+          if (mThumb.startsWith('http')) {
+            mediaUrls.add(upgradeTwitterImageToOrig(mThumb));
+            photoCount++;
+          }
+        } else if (type == 'video' || type == 'animated_gif') {
+          final variants = m['video_info']?['variants'] as List?;
+          String? bestVid;
+          int bestBitrate = -1;
+          if (variants != null) {
+            for (final v in variants) {
+              if (v is! Map) continue;
+              final ct = v['content_type']?.toString().toLowerCase() ?? '';
+              final u = v['url']?.toString() ?? '';
+              if (!u.startsWith('http') || !ct.contains('mp4')) continue;
+              final br = (v['bitrate'] as num?)?.toInt() ?? 0;
+              if (bestVid == null || br >= bestBitrate) {
+                bestBitrate = br;
+                bestVid = u;
+              }
+            }
+          }
+          if (bestVid != null) {
+            mediaUrls.add(bestVid);
+            if (type == 'animated_gif') {
+              gifCount++;
+            } else {
+              videoCount++;
+              final d = (m['video_info']?['duration_millis'] as num?)?.toInt() ?? 0;
+              if (d > durMs) durMs = d;
+            }
+          }
+        }
+      }
+
+      if (mediaUrls.isEmpty) continue;
+      final hasVid = videoCount > 0 || gifCount > 0;
+      final badge = photoCount > 0 && hasVid
+          ? '${photoCount}F+${videoCount + gifCount}V'
+          : (gifCount > 0 && videoCount == 0
+              ? 'GIF'
+              : (videoCount > 0
+                  ? (durMs > 0
+                      ? '${(durMs ~/ 1000) ~/ 60}:${((durMs ~/ 1000) % 60).toString().padLeft(2, '0')}'
+                      : (videoCount > 1 ? '$videoCount Video' : 'Video'))
+                  : (photoCount > 1 ? '$photoCount Foto' : 'Foto')));
+
+      items.add(
+        SelectableMediaItem(
+          id: 'x_pub_$tweetId',
+          title: rawText.isNotEmpty
+              ? rawText
+              : 'Post X @$screenName ($tweetId)',
+          thumbnailUrl: thumb,
+          directUrl: mediaUrls.first,
+          galleryUrls: mediaUrls,
+          sourcePostUrl: 'https://x.com/$screenName/status/$tweetId',
+          extension: hasVid && photoCount == 0 ? 'mp4' : 'jpg',
+          kind: hasVid && photoCount == 0 ? MediaKind.video : MediaKind.image,
+          engine: DownloadEngine.directHttp,
+          badgeLabel: badge,
+          author: screenName,
+        ),
+      );
+    }
+
+    return items;
+  }
 
   Future<MediaInfo?> extractXFallback(String url) async {
     try {
@@ -1843,8 +2039,411 @@ class DirectExtractors {
   }
 
   // ===========================================================================
-  // INSTAGRAM: Canonical /share/ resolver + GraphQL + Embed (NEVER photo for Reel!)
+  // INSTAGRAM: Full Profile Feed (ALL Photos + Carousels + Reels), Canonical /share/
+  //            resolver, GraphQL & Embed (NEVER photo for Reel!)
   // ===========================================================================
+
+  /// Extracts ALL media from an Instagram profile (single photos, multi-slide
+  /// carousels, AND Reels/videos) using Instagram's web APIs with the user's
+  /// logged-in WebView cookies (or anonymous web_profile_info fallback).
+  Future<MediaInfo?> extractInstagramProfile(
+    String originalUrl,
+    String username, {
+    String cookieHeader = '',
+  }) async {
+    final cleanUser = username.replaceFirst('@', '').trim();
+    if (cleanUser.isEmpty) return null;
+
+    String csrf = '';
+    if (cookieHeader.isNotEmpty) {
+      final m = RegExp(r'(?:^|;\s*)csrftoken=([^;]+)').firstMatch(cookieHeader);
+      if (m != null) csrf = m.group(1)!.trim();
+    }
+
+    final apiHeaders = <String, String>{
+      'User-Agent': _desktopChromeUa,
+      'Accept': '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'X-IG-App-ID': '936619743392459',
+      'X-ASBD-ID': '129477',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Referer': 'https://www.instagram.com/$cleanUser/',
+      if (csrf.isNotEmpty) 'X-CSRFToken': csrf,
+      if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
+    };
+    final mediaHeaders = <String, String>{
+      'User-Agent': _desktopChromeUa,
+      'Referer': 'https://www.instagram.com/',
+      if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
+    };
+
+    final items = <SelectableMediaItem>[];
+    final seenCodes = <String>{};
+
+    void appendParsed(List<SelectableMediaItem> parsed) {
+      for (final it in parsed) {
+        if (seenCodes.add(it.id)) {
+          items.add(it);
+        }
+      }
+    }
+
+    // Attempt 1: Paginated v1 username feed API (returns ALL photos, carousels & reels!)
+    try {
+      String? maxId;
+      for (int page = 0; page < 18; page++) {
+        final qp = <String, dynamic>{'count': 33};
+        if (maxId != null && maxId.isNotEmpty) qp['max_id'] = maxId;
+
+        final res = await _dio.get<dynamic>(
+          'https://www.instagram.com/api/v1/feed/user/$cleanUser/username/',
+          queryParameters: qp,
+          options: Options(
+            headers: apiHeaders,
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        if (res.statusCode != 200) break;
+        final body =
+            res.data is String ? jsonDecode(res.data as String) : res.data;
+        if (body is! Map) break;
+        final rawItems = body['items'] as List?;
+        if (rawItems == null || rawItems.isEmpty) break;
+
+        final before = items.length;
+        appendParsed(
+          parseInstagramFeedV1Items(
+            rawItems,
+            fallbackAuthor: cleanUser,
+            headers: mediaHeaders,
+          ),
+        );
+
+        final moreAvailable = body['more_available'] == true;
+        final nextMaxId = body['next_max_id']?.toString().trim();
+        if (!moreAvailable ||
+            nextMaxId == null ||
+            nextMaxId.isEmpty ||
+            nextMaxId == maxId ||
+            items.length == before) {
+          break;
+        }
+        maxId = nextMaxId;
+        await Future<void>.delayed(const Duration(milliseconds: 180));
+      }
+    } catch (_) {}
+
+    // Attempt 2: web_profile_info (gets user_id + initial timeline photos/carousels/reels,
+    // then paginates numeric user_id feed when logged in!)
+    if (items.isEmpty) {
+      try {
+        final infoRes = await _dio.get<dynamic>(
+          'https://www.instagram.com/api/v1/users/web_profile_info/',
+          queryParameters: {'username': cleanUser},
+          options: Options(
+            headers: apiHeaders,
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        if (infoRes.statusCode == 200) {
+          final body = infoRes.data is String
+              ? jsonDecode(infoRes.data as String)
+              : infoRes.data;
+          if (body is Map) {
+            final user = body['data']?['user'] as Map?;
+            if (user != null) {
+              final userId = user['id']?.toString().trim() ?? '';
+              final edges =
+                  user['edge_owner_to_timeline_media']?['edges'] as List?;
+              if (edges != null && edges.isNotEmpty) {
+                appendParsed(
+                  parseInstagramTimelineEdges(
+                    edges,
+                    fallbackAuthor: cleanUser,
+                    headers: mediaHeaders,
+                  ),
+                );
+              }
+              if (userId.isNotEmpty && cookieHeader.isNotEmpty) {
+                String? maxId;
+                for (int page = 0; page < 18; page++) {
+                  final qp = <String, dynamic>{'count': 33};
+                  if (maxId != null && maxId.isNotEmpty) qp['max_id'] = maxId;
+                  final feedRes = await _dio.get<dynamic>(
+                    'https://www.instagram.com/api/v1/feed/user/$userId/',
+                    queryParameters: qp,
+                    options: Options(
+                      headers: apiHeaders,
+                      validateStatus: (s) => s != null && s < 500,
+                    ),
+                  );
+                  if (feedRes.statusCode != 200) break;
+                  final fBody = feedRes.data is String
+                      ? jsonDecode(feedRes.data as String)
+                      : feedRes.data;
+                  if (fBody is! Map) break;
+                  final rawItems = fBody['items'] as List?;
+                  if (rawItems == null || rawItems.isEmpty) break;
+                  final before = items.length;
+                  appendParsed(
+                    parseInstagramFeedV1Items(
+                      rawItems,
+                      fallbackAuthor: cleanUser,
+                      headers: mediaHeaders,
+                    ),
+                  );
+                  final more = fBody['more_available'] == true;
+                  final nextId = fBody['next_max_id']?.toString().trim();
+                  if (!more ||
+                      nextId == null ||
+                      nextId.isEmpty ||
+                      nextId == maxId ||
+                      items.length == before) {
+                    break;
+                  }
+                  maxId = nextId;
+                  await Future<void>.delayed(const Duration(milliseconds: 180));
+                }
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (items.isEmpty) return null;
+
+    final profileUrl = 'https://www.instagram.com/$cleanUser/';
+    return MediaInfo(
+      originalUrl: profileUrl,
+      platform: MediaPlatform.instagram,
+      title: 'Profil Instagram @$cleanUser (${items.length} media)',
+      author: cleanUser,
+      thumbnailUrl: items
+          .map((e) => e.thumbnailUrl)
+          .whereType<String>()
+          .firstOrNull,
+      thumbnailHeaders: mediaHeaders,
+      extractorLabel: 'Instagram Profil Lengkap',
+      options: const [],
+      selectableItems: items,
+      isBulkProfile: true,
+      creatorProfileUrl: profileUrl,
+    );
+  }
+
+  static String? _bestIgImageUrl(dynamic imageVersions2) {
+    if (imageVersions2 is! Map) return null;
+    final candidates = imageVersions2['candidates'] as List?;
+    if (candidates == null || candidates.isEmpty) return null;
+    String? best;
+    int bestArea = -1;
+    for (final c in candidates) {
+      if (c is! Map) continue;
+      final u = c['url']?.toString() ?? '';
+      if (!u.startsWith('http')) continue;
+      final area =
+          ((c['width'] as num?)?.toInt() ?? 0) * ((c['height'] as num?)?.toInt() ?? 0);
+      if (best == null || area > bestArea) {
+        bestArea = area;
+        best = u;
+      }
+    }
+    return best;
+  }
+
+  static String? _bestIgVideoUrl(dynamic videoVersions) {
+    if (videoVersions is! List || videoVersions.isEmpty) return null;
+    String? best;
+    int bestW = -1;
+    for (final v in videoVersions) {
+      if (v is! Map) continue;
+      final u = v['url']?.toString() ?? '';
+      if (!u.startsWith('http')) continue;
+      final w = (v['width'] as num?)?.toInt() ?? 0;
+      if (best == null || w > bestW) {
+        bestW = w;
+        best = u;
+      }
+    }
+    return best;
+  }
+
+  /// Parses Instagram `/api/v1/feed/user/` JSON items (photos, multi-slide
+  /// carousels, Reels & videos) into `SelectableMediaItem`s.
+  static List<SelectableMediaItem> parseInstagramFeedV1Items(
+    List<dynamic> rawItems, {
+    required String fallbackAuthor,
+    Map<String, String> headers = const {},
+  }) {
+    final out = <SelectableMediaItem>[];
+    final seenCodes = <String>{};
+
+    for (final raw in rawItems) {
+      if (raw is! Map) continue;
+      final code = raw['code']?.toString().trim() ?? '';
+      if (code.isEmpty || !seenCodes.add(code)) continue;
+
+      final author = (raw['user']?['username']?.toString().trim().isNotEmpty == true)
+          ? raw['user']['username'].toString().trim()
+          : fallbackAuthor;
+      final caption = raw['caption']?['text']?.toString().trim() ?? '';
+      final mediaType = (raw['media_type'] as num?)?.toInt() ?? 1;
+      final productType = raw['product_type']?.toString().toLowerCase() ?? '';
+      final isReel = productType == 'clips';
+
+      final mediaUrls = <String>[];
+      String? thumb = _bestIgImageUrl(raw['image_versions2']);
+      int photoCount = 0;
+      int videoCount = 0;
+
+      final carousel = raw['carousel_media'] as List?;
+      if (mediaType == 8 && carousel != null && carousel.isNotEmpty) {
+        for (final slide in carousel) {
+          if (slide is! Map) continue;
+          final sVid = _bestIgVideoUrl(slide['video_versions']);
+          final sImg = _bestIgImageUrl(slide['image_versions2']);
+          thumb ??= sImg;
+          if (sVid != null) {
+            mediaUrls.add(sVid);
+            videoCount++;
+          } else if (sImg != null) {
+            mediaUrls.add(sImg);
+            photoCount++;
+          }
+        }
+      } else if (mediaType == 2 || _bestIgVideoUrl(raw['video_versions']) != null) {
+        final vUrl = _bestIgVideoUrl(raw['video_versions']);
+        if (vUrl != null) {
+          mediaUrls.add(vUrl);
+          videoCount++;
+        }
+      } else {
+        if (thumb != null) {
+          mediaUrls.add(thumb);
+          photoCount++;
+        }
+      }
+
+      if (mediaUrls.isEmpty && thumb == null) continue;
+      final totalSlides = photoCount + videoCount;
+      final durSec = (raw['video_duration'] as num?)?.round() ?? 0;
+      final badge = totalSlides > 1
+          ? '$totalSlides Slide'
+          : (isReel
+              ? (durSec > 0
+                  ? 'Reel ${durSec ~/ 60}:${(durSec % 60).toString().padLeft(2, '0')}'
+                  : 'Reel')
+              : (videoCount > 0 ? 'Video' : 'Foto'));
+
+      final postSegment = isReel ? 'reel' : 'p';
+      final isPureVideo = videoCount > 0 && photoCount == 0;
+      out.add(
+        SelectableMediaItem(
+          id: 'ig_prof_$code',
+          title: caption.isNotEmpty ? caption : 'Instagram_$code',
+          thumbnailUrl: thumb ?? (mediaUrls.isNotEmpty ? mediaUrls.first : null),
+          directUrl: mediaUrls.isNotEmpty ? mediaUrls.first : null,
+          galleryUrls: mediaUrls,
+          sourcePostUrl: 'https://www.instagram.com/$postSegment/$code/',
+          extension: isPureVideo ? 'mp4' : 'jpg',
+          kind: isPureVideo ? MediaKind.video : MediaKind.image,
+          engine: mediaUrls.isNotEmpty
+              ? DownloadEngine.directHttp
+              : DownloadEngine.ytDlp,
+          headers: headers,
+          badgeLabel: badge,
+          author: author,
+        ),
+      );
+    }
+
+    return out;
+  }
+
+  /// Parses Instagram `edge_owner_to_timeline_media.edges` (from `web_profile_info`)
+  /// into `SelectableMediaItem`s supporting single photos, sidecar carousels & videos.
+  static List<SelectableMediaItem> parseInstagramTimelineEdges(
+    List<dynamic> edges, {
+    required String fallbackAuthor,
+    Map<String, String> headers = const {},
+  }) {
+    final out = <SelectableMediaItem>[];
+    final seenCodes = <String>{};
+
+    for (final edge in edges) {
+      final node = edge is Map ? edge['node'] : null;
+      if (node is! Map) continue;
+      final code = node['shortcode']?.toString().trim() ?? '';
+      if (code.isEmpty || !seenCodes.add(code)) continue;
+
+      final author = (node['owner']?['username']?.toString().trim().isNotEmpty == true)
+          ? node['owner']['username'].toString().trim()
+          : fallbackAuthor;
+      final captionEdges = node['edge_media_to_caption']?['edges'] as List?;
+      final caption = (captionEdges != null && captionEdges.isNotEmpty)
+          ? (captionEdges.first?['node']?['text']?.toString().trim() ?? '')
+          : '';
+      final thumb = (node['display_url'] ?? node['thumbnail_src'])?.toString();
+
+      final mediaUrls = <String>[];
+      int photoCount = 0;
+      int videoCount = 0;
+
+      final sidecar = node['edge_sidecar_to_children']?['edges'] as List?;
+      if (sidecar != null && sidecar.isNotEmpty) {
+        for (final sEdge in sidecar) {
+          final sn = sEdge is Map ? sEdge['node'] : null;
+          if (sn is! Map) continue;
+          final sVid = sn['video_url']?.toString() ?? '';
+          final sImg = sn['display_url']?.toString() ?? '';
+          if (sn['is_video'] == true && sVid.startsWith('http')) {
+            mediaUrls.add(sVid);
+            videoCount++;
+          } else if (sImg.startsWith('http')) {
+            mediaUrls.add(sImg);
+            photoCount++;
+          }
+        }
+      } else if (node['is_video'] == true) {
+        final vUrl = node['video_url']?.toString() ?? '';
+        if (vUrl.startsWith('http')) mediaUrls.add(vUrl);
+        videoCount++;
+      } else if (thumb != null && thumb.startsWith('http')) {
+        mediaUrls.add(thumb);
+        photoCount++;
+      }
+
+      final isReel = node['product_type']?.toString().toLowerCase() == 'clips';
+      final totalSlides = photoCount + videoCount;
+      final badge = totalSlides > 1
+          ? '$totalSlides Slide'
+          : (isReel ? 'Reel' : (videoCount > 0 ? 'Video' : 'Foto'));
+      final isPureVideo = videoCount > 0 && photoCount == 0;
+      final seg = isReel ? 'reel' : 'p';
+
+      out.add(
+        SelectableMediaItem(
+          id: 'ig_prof_$code',
+          title: caption.isNotEmpty ? caption : 'Instagram_$code',
+          thumbnailUrl: thumb,
+          directUrl: mediaUrls.isNotEmpty ? mediaUrls.first : null,
+          galleryUrls: mediaUrls,
+          sourcePostUrl: 'https://www.instagram.com/$seg/$code/',
+          extension: isPureVideo ? 'mp4' : 'jpg',
+          kind: isPureVideo ? MediaKind.video : MediaKind.image,
+          engine: mediaUrls.isNotEmpty
+              ? DownloadEngine.directHttp
+              : DownloadEngine.ytDlp,
+          headers: headers,
+          badgeLabel: badge,
+          author: author,
+        ),
+      );
+    }
+
+    return out;
+  }
 
   Future<String> resolveInstagramUrl(String url) async {
     final lower = url.toLowerCase();

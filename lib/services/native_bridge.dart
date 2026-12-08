@@ -249,6 +249,7 @@ class SniffedProfileItem {
   final String badge;
   final String kind;
   final String author;
+  final List<String> mediaUrls;
 
   const SniffedProfileItem({
     required this.id,
@@ -258,9 +259,15 @@ class SniffedProfileItem {
     required this.badge,
     required this.kind,
     required this.author,
+    this.mediaUrls = const [],
   });
 
   factory SniffedProfileItem.fromMap(Map<dynamic, dynamic> map) {
+    final rawMedia = (map['mediaUrls'] as List?)
+            ?.map((e) => e.toString().trim())
+            .where((u) => u.startsWith('http'))
+            .toList(growable: false) ??
+        const <String>[];
     return SniffedProfileItem(
       id: map['id']?.toString() ?? '',
       url: map['url']?.toString() ?? '',
@@ -269,6 +276,7 @@ class SniffedProfileItem {
       badge: map['badge']?.toString() ?? '',
       kind: map['kind']?.toString() ?? 'video',
       author: map['author']?.toString() ?? '',
+      mediaUrls: rawMedia,
     );
   }
 }
@@ -277,11 +285,17 @@ class SniffedProfileResult {
   final String finalUrl;
   final String creator;
   final List<SniffedProfileItem> items;
+  final String cookies;
+  final String userAgent;
+  final bool loginRequired;
 
   const SniffedProfileResult({
     required this.finalUrl,
     required this.creator,
     required this.items,
+    this.cookies = '',
+    this.userAgent = '',
+    this.loginRequired = false,
   });
 
   factory SniffedProfileResult.fromMap(Map<dynamic, dynamic> map) {
@@ -296,6 +310,9 @@ class SniffedProfileResult {
       finalUrl: map['finalUrl']?.toString() ?? '',
       creator: map['creator']?.toString() ?? '',
       items: parsed,
+      cookies: map['cookies']?.toString() ?? '',
+      userAgent: map['userAgent']?.toString() ?? '',
+      loginRequired: map['loginRequired'] as bool? ?? false,
     );
   }
 }

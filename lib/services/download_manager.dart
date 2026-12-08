@@ -146,6 +146,7 @@ class DownloadManager extends ChangeNotifier {
   bool _facebookLoggedIn = false;
   bool _pixivLoggedIn = false;
   bool _tiktokLoggedIn = false;
+  bool _xLoggedIn = false;
   bool _isDisposed = false;
   String? _engineError;
   String? _analyzeError;
@@ -677,6 +678,7 @@ class DownloadManager extends ChangeNotifier {
   bool get facebookLoggedIn => _facebookLoggedIn;
   bool get pixivLoggedIn => _pixivLoggedIn;
   bool get tiktokLoggedIn => _tiktokLoggedIn;
+  bool get xLoggedIn => _xLoggedIn;
   String? get engineError => _engineError;
   String? get analyzeError => _analyzeError;
   MediaInfo? get currentPreview => _currentPreview;
@@ -1352,6 +1354,7 @@ class DownloadManager extends ChangeNotifier {
       _facebookLoggedIn = status['facebook'] ?? false;
       _pixivLoggedIn = status['pixiv'] ?? false;
       _tiktokLoggedIn = status['tiktok'] ?? false;
+      _xLoggedIn = status['x'] ?? false;
       _notifyImmediate();
     } catch (_) {}
   }
@@ -1374,6 +1377,7 @@ class DownloadManager extends ChangeNotifier {
       _facebookLoggedIn = false;
       _pixivLoggedIn = false;
       _tiktokLoggedIn = false;
+      _xLoggedIn = false;
       _notifyImmediate();
     } catch (_) {}
   }
@@ -1853,11 +1857,25 @@ class DownloadManager extends ChangeNotifier {
       final isAudio = audioOnly && sel.kind == MediaKind.video;
       final ext = isAudio ? 'mp3' : sel.extension;
       final kind = isAudio ? MediaKind.audio : sel.kind;
-      final isDirect =
-          (sel.pixivIllustId != null && sel.pixivIllustId!.isNotEmpty) ||
+      final effectiveGallery = sel.galleryUrls.isNotEmpty
+          ? sel.galleryUrls
+          : (sel.kind == MediaKind.image &&
+                  sel.directUrl != null &&
+                  sel.directUrl!.startsWith('http')
+              ? <String>[sel.directUrl!]
+              : const <String>[]);
+      final isSocialPostResolve = !isAudio &&
+          (collectionInfo.platform == MediaPlatform.instagram ||
+              collectionInfo.platform == MediaPlatform.x) &&
+          sel.sourcePostUrl != null &&
+          sel.sourcePostUrl!.startsWith('http');
+      final isDirect = !isAudio &&
+          ((sel.pixivIllustId != null && sel.pixivIllustId!.isNotEmpty) ||
+              effectiveGallery.isNotEmpty ||
               (sel.engine == DownloadEngine.directHttp &&
                   sel.directUrl != null &&
-                  sel.directUrl!.startsWith('http'));
+                  sel.directUrl!.startsWith('http')) ||
+              isSocialPostResolve);
 
       final resumePayload = <String, dynamic>{
         'engine': isDirect ? DownloadEngine.directHttp.name : DownloadEngine.ytDlp.name,
@@ -1865,9 +1883,7 @@ class DownloadManager extends ChangeNotifier {
           'pixivIllustId': sel.pixivIllustId,
         if (sel.isPixivUgoira) 'isPixivUgoira': true,
         if (sel.directUrl != null) 'directUrl': sel.directUrl,
-        'galleryUrls': sel.kind == MediaKind.image && sel.directUrl != null
-            ? [sel.directUrl!]
-            : const <String>[],
+        'galleryUrls': effectiveGallery,
         'headers': sel.headers,
         'ytDlpFormatSelector': isAudio
             ? null
@@ -1880,6 +1896,31 @@ class DownloadManager extends ChangeNotifier {
         'markAlbumKey': true,
       };
 
+      final safeTitleBase = _sanitizeBaseName(sel.title);
+      final initialSubs = effectiveGallery.length > 1
+          ? List<SubFileTask>.generate(
+              effectiveGallery.length,
+              (idx) {
+                final subExt = _detectExtFromUrlOrDefault(
+                  effectiveGallery[idx],
+                  ext,
+                );
+                return SubFileTask(
+                  id: '${taskId}_$idx',
+                  fileName: '${safeTitleBase}_${idx + 1}.$subExt',
+                  status: DownloadStatus.queued,
+                );
+              },
+              growable: false,
+            )
+          : [
+              SubFileTask(
+                id: '${taskId}_0',
+                fileName: '$safeTitleBase.$ext',
+                status: DownloadStatus.queued,
+              ),
+            ];
+
       newItems.add(
         DownloadItem(
           id: taskId,
@@ -1890,21 +1931,18 @@ class DownloadManager extends ChangeNotifier {
           title: sel.title,
           author: sel.author ?? collectionInfo.author,
           thumbnailUrl: sel.thumbnailUrl,
-          formatLabel:
-              isAudio ? 'Audio MP3 (Massal)' : 'Massal (${ext.toUpperCase()})',
+          formatLabel: isAudio
+              ? 'Audio MP3 (Massal)'
+              : (effectiveGallery.length > 1
+                  ? 'Massal (${effectiveGallery.length} file)'
+                  : 'Massal (${ext.toUpperCase()})'),
           extension: ext,
           mediaKind: kind,
           status: DownloadStatus.queued,
           progress: 0,
           statusText: 'Dalam antrean (${i + 1}/${eligible.length})...',
           createdAt: DateTime.now(),
-          subFiles: [
-            SubFileTask(
-              id: '${taskId}_0',
-              fileName: '${_sanitizeBaseName(sel.title)}.$ext',
-              status: DownloadStatus.queued,
-            ),
-          ],
+          subFiles: initialSubs,
           resumePayload: resumePayload,
         ),
       );
@@ -1986,17 +2024,30 @@ class DownloadManager extends ChangeNotifier {
             return false;
           }
 
-          if (sel.directUrl != null && sel.directUrl!.startsWith('http')) {
+          final effectiveGallery = sel.galleryUrls.isNotEmpty
+              ? sel.galleryUrls
+              : (sel.kind == MediaKind.image &&
+                      sel.directUrl != null &&
+                      sel.directUrl!.startsWith('http')
+                  ? <String>[sel.directUrl!]
+                  : const <String>[]);
+          final primaryDirect = (sel.directUrl != null &&
+                  sel.directUrl!.startsWith('http'))
+              ? sel.directUrl
+              : (effectiveGallery.isNotEmpty ? effectiveGallery.first : null);
+
+          if (primaryDirect != null) {
             final opt = MediaFormatOption(
               id: 'bulk_direct_${sel.id}',
-              label: sel.extension.toUpperCase(),
+              label: effectiveGallery.length > 1
+                  ? '${effectiveGallery.length} File'
+                  : sel.extension.toUpperCase(),
               subtitle: 'Direct',
               extension: sel.extension,
               kind: sel.kind,
               engine: DownloadEngine.directHttp,
-              directUrl: sel.directUrl,
-              galleryUrls:
-                  sel.kind == MediaKind.image ? [sel.directUrl!] : const [],
+              directUrl: primaryDirect,
+              galleryUrls: effectiveGallery,
               headers: sel.headers,
             );
             await _runDirectHttpDownload(
@@ -2007,6 +2058,15 @@ class DownloadManager extends ChangeNotifier {
               acquireAlbumSlot: false,
             );
             await _applyRateLimitDelay(taskId);
+          } else if (sel.sourcePostUrl != null &&
+              sel.sourcePostUrl!.startsWith('http')) {
+            await _executeSocialPostBulkTask(
+              taskId: taskId,
+              info: singleInfo,
+              postUrl: sel.sourcePostUrl!,
+              extraMarkerKeys: [sel.markerKey],
+            );
+            await _applyRateLimitDelay(taskId);
           }
           return false;
         });
@@ -2015,6 +2075,140 @@ class DownloadManager extends ChangeNotifier {
     }
 
     await Future.wait(List.generate(workerCount, (_) => worker()));
+  }
+
+  /// Resolves an Instagram or X/Twitter profile post URL (photo, multi-photo,
+  /// mixed carousel, GIF, or Reel/video) into direct downloadable media URLs so
+  /// photo & carousel posts NEVER fail inside yt-dlp!
+  Future<void> _executeSocialPostBulkTask({
+    required String taskId,
+    required MediaInfo info,
+    required String postUrl,
+    required List<String> extraMarkerKeys,
+  }) async {
+    if (_isTaskStopped(taskId)) return;
+    _updateItem(
+      taskId,
+      (item) => item.copyWith(
+        status: DownloadStatus.downloading,
+        statusText: 'Memuat media postingan ${info.platform.label}...',
+      ),
+    );
+
+    try {
+      MediaInfo? resolved;
+      if (info.platform == MediaPlatform.x) {
+        resolved = await _extractor.directExtractors.extractXFallback(postUrl);
+      } else if (info.platform == MediaPlatform.instagram) {
+        final igCookie = await _safeCookieHeader('https://www.instagram.com/');
+        resolved = await _extractor.directExtractors.extractInstagramDirect(
+          postUrl,
+          cookieHeader: igCookie,
+        );
+      }
+
+      if (_isTaskStopped(taskId)) return;
+
+      if (resolved == null) {
+        final cookiesPath =
+            await _storage.getCookiesFilePath(_settings.customCookies);
+        resolved = await _extractor.analyzeLink(
+          rawInput: postUrl,
+          cookiesPath: cookiesPath,
+        );
+      }
+
+      if (_isTaskStopped(taskId)) return;
+
+      // Gather ALL direct photos + videos from this post/carousel/tweet!
+      final allDirectUrls = <String>[];
+      final seenUrls = <String>{};
+      Map<String, String> resolvedHeaders = const {};
+
+      for (final opt in resolved.options) {
+        if (opt.engine != DownloadEngine.directHttp || opt.isAudio) continue;
+        if (resolvedHeaders.isEmpty && opt.headers.isNotEmpty) {
+          resolvedHeaders = opt.headers;
+        }
+        if (opt.galleryUrls.isNotEmpty) {
+          for (final u in opt.galleryUrls) {
+            if (u.startsWith('http') && seenUrls.add(u)) allDirectUrls.add(u);
+          }
+        } else if (opt.directUrl != null &&
+            opt.directUrl!.startsWith('http') &&
+            seenUrls.add(opt.directUrl!)) {
+          allDirectUrls.add(opt.directUrl!);
+        }
+      }
+
+      final effectiveInfo = MediaInfo(
+        originalUrl: postUrl,
+        platform: info.platform,
+        title: resolved.title.trim().isNotEmpty ? resolved.title : info.title,
+        author: resolved.author.trim().isNotEmpty &&
+                resolved.author != info.platform.label
+            ? resolved.author
+            : info.author,
+        thumbnailUrl: resolved.thumbnailUrl ?? info.thumbnailUrl,
+        extractorLabel: resolved.extractorLabel,
+        options: resolved.options,
+        tags: resolved.tags.isNotEmpty ? resolved.tags : info.tags,
+      );
+
+      if (allDirectUrls.isNotEmpty) {
+        final firstExt = _detectExtFromUrlOrDefault(allDirectUrls.first, 'jpg');
+        final firstKind =
+            (firstExt == 'mp4' || firstExt == 'webm' || firstExt == 'm4v')
+                ? MediaKind.video
+                : MediaKind.image;
+        final opt = MediaFormatOption(
+          id: 'social_bulk_$taskId',
+          label: allDirectUrls.length > 1
+              ? '${allDirectUrls.length} Media'
+              : firstExt.toUpperCase(),
+          subtitle: effectiveInfo.extractorLabel,
+          extension: firstExt,
+          kind: firstKind,
+          engine: DownloadEngine.directHttp,
+          directUrl: allDirectUrls.first,
+          galleryUrls: allDirectUrls,
+          headers: resolvedHeaders,
+        );
+        await _runDirectHttpDownload(
+          taskId,
+          effectiveInfo,
+          opt,
+          extraMarkerKeys: extraMarkerKeys,
+          acquireAlbumSlot: false,
+        );
+        return;
+      }
+
+      // Fallback for video-only posts needing yt-dlp
+      if (resolved.options.isNotEmpty) {
+        await _runYtDlpDownload(
+          taskId,
+          effectiveInfo,
+          pickDefaultOption(resolved),
+          extraMarkerKeys: extraMarkerKeys,
+        );
+        return;
+      }
+
+      throw Exception('Media tidak ditemukan pada postingan ini.');
+    } catch (e) {
+      if (_isTaskStopped(taskId)) return;
+      final cleanErr = e.toString().replaceFirst('Exception: ', '').trim();
+      _updateItem(
+        taskId,
+        (item) => item.copyWith(
+          status: DownloadStatus.failed,
+          statusText: 'Unduhan gagal',
+          errorMessage: cleanErr,
+        ),
+      );
+      _schedulePostDownloadSync(includeMediaRefresh: false);
+    }
   }
 
   Future<void> _executePixivArtworkTask({
@@ -2851,7 +3045,7 @@ class DownloadManager extends ChangeNotifier {
 
     try {
       final cacheDir = await getTemporaryDirectory();
-      final urlsToDownload = option.isMultiImage
+      final urlsToDownload = option.isMultiFile
           ? option.galleryUrls
           : [if (option.directUrl != null) option.directUrl!];
 
@@ -3487,11 +3681,21 @@ class DownloadManager extends ChangeNotifier {
 
   String _detectExtFromUrlOrDefault(String url, String fallback) {
     final lower = url.toLowerCase();
-    if (fallback == 'jpg' || fallback == 'png' || fallback == 'webp') {
-      if (lower.contains('.png')) return 'png';
-      if (lower.contains('.webp')) return 'webp';
-      if (lower.contains('.gif')) return 'gif';
-      if (lower.contains('.jpg') || lower.contains('.jpeg')) return 'jpg';
+    if (lower.contains('.mp4') ||
+        lower.contains('video.twimg.com') ||
+        lower.contains('/v/t50.') ||
+        lower.contains('mime_type=video')) {
+      return 'mp4';
+    }
+    if (lower.contains('.webm')) return 'webm';
+    if (lower.contains('format=png') || lower.contains('.png')) return 'png';
+    if (lower.contains('format=webp') || lower.contains('.webp')) return 'webp';
+    if (lower.contains('format=gif') || lower.contains('.gif')) return 'gif';
+    if (lower.contains('format=jpg') ||
+        lower.contains('format=jpeg') ||
+        lower.contains('.jpg') ||
+        lower.contains('.jpeg')) {
+      return 'jpg';
     }
     return fallback;
   }

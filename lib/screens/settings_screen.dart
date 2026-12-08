@@ -25,6 +25,7 @@ class SettingsScreen extends StatelessWidget {
     if (manager.douyinLoggedIn) count++;
     if (manager.facebookLoggedIn) count++;
     if (manager.pixivLoggedIn) count++;
+    if (manager.xLoggedIn) count++;
     return count;
   }
 
@@ -62,10 +63,10 @@ class SettingsScreen extends StatelessWidget {
                     _SettingsMenuTile(
                       title: 'Akun & Login Platform',
                       subtitle: sessions > 0
-                          ? '$sessions/5 login browser aktif${settings.hasCookies ? ' • Cookies manual' : ''}'
+                          ? '$sessions/6 login browser aktif${settings.hasCookies ? ' • Cookies manual' : ''}'
                           : (settings.hasCookies
                               ? 'Cookies manual aktif'
-                              : 'Login IG, TikTok, Douyin, FB, Pixiv & Cookies'),
+                              : 'Login IG, X, TikTok, Douyin, FB, Pixiv & Cookies'),
                       onTap: () {
                         manager.refreshBrowserSessions();
                         _openSubmenu(
@@ -521,7 +522,8 @@ class _AccountsLoginSubmenu extends StatelessWidget {
               manager.tiktokLoggedIn ||
               manager.douyinLoggedIn ||
               manager.facebookLoggedIn ||
-              manager.pixivLoggedIn;
+              manager.pixivLoggedIn ||
+              manager.xLoggedIn;
 
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
@@ -608,20 +610,38 @@ class _AccountsLoginSubmenu extends StatelessWidget {
                             ],
                           ),
                           const SizedBox(height: 8),
-                          SizedBox(
-                            width: double.infinity,
-                            child: _LoginChipBtn(
-                              label: manager.pixivLoggedIn
-                                  ? 'Pixiv Aktif'
-                                  : 'Login Pixiv',
-                              active: manager.pixivLoggedIn,
-                              onTap: () => _doBrowserLogin(
-                                context,
-                                manager,
-                                'pixiv',
-                                'Pixiv',
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _LoginChipBtn(
+                                  label: manager.pixivLoggedIn
+                                      ? 'Pixiv Aktif'
+                                      : 'Login Pixiv',
+                                  active: manager.pixivLoggedIn,
+                                  onTap: () => _doBrowserLogin(
+                                    context,
+                                    manager,
+                                    'pixiv',
+                                    'Pixiv',
+                                  ),
+                                ),
                               ),
-                            ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: _LoginChipBtn(
+                                  label: manager.xLoggedIn
+                                      ? 'X Aktif'
+                                      : 'Login X',
+                                  active: manager.xLoggedIn,
+                                  onTap: () => _doBrowserLogin(
+                                    context,
+                                    manager,
+                                    'x',
+                                    'X (Twitter)',
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

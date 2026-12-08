@@ -688,5 +688,194 @@ void main() {
 
       m.dispose();
     });
+
+    test('Instagram & X profile parsers extract ALL photos, multi-slide carousels, GIFs & videos (not Reels-only)', () {
+      // 1) URL detection for IG /username/reels/ vs single /reels/<code> and X /username/media
+      final igProfileReelsTab =
+          UrlParser.inspect('https://www.instagram.com/art_creator/reels/');
+      expect(igProfileReelsTab?.platform, MediaPlatform.instagram);
+      expect(igProfileReelsTab?.kind, LinkKind.profile);
+      expect(igProfileReelsTab?.usernameHint, 'art_creator');
+
+      final igSingleReel =
+          UrlParser.inspect('https://www.instagram.com/reels/C8AbCdEf123/');
+      expect(igSingleReel?.platform, MediaPlatform.instagram);
+      expect(igSingleReel?.kind, LinkKind.singlePost);
+
+      final xMediaTab = UrlParser.inspect('https://x.com/pixel_artist/media');
+      expect(xMediaTab?.platform, MediaPlatform.x);
+      expect(xMediaTab?.kind, LinkKind.profile);
+      expect(xMediaTab?.usernameHint, 'pixel_artist');
+
+      // 2) Instagram v1 feed parser: single photo + mixed carousel (photo+video) + Reel
+      final igItems = DirectExtractors.parseInstagramFeedV1Items(
+        [
+          {
+            'code': 'PHOTO12345',
+            'media_type': 1,
+            'user': {'username': 'art_creator'},
+            'caption': {'text': 'Morning sketch'},
+            'image_versions2': {
+              'candidates': [
+                {'url': 'https://cdn.ig/small.jpg', 'width': 400, 'height': 400},
+                {'url': 'https://cdn.ig/full_hd.jpg', 'width': 1080, 'height': 1350},
+              ],
+            },
+          },
+          {
+            'code': 'CAROUSEL99',
+            'media_type': 8,
+            'user': {'username': 'art_creator'},
+            'caption': {'text': 'Art dump'},
+            'carousel_media': [
+              {
+                'image_versions2': {
+                  'candidates': [
+                    {'url': 'https://cdn.ig/slide1.jpg', 'width': 1080, 'height': 1080},
+                  ],
+                },
+              },
+              {
+                'video_versions': [
+                  {'url': 'https://cdn.ig/slide2_hd.mp4', 'width': 1080},
+                ],
+                'image_versions2': {
+                  'candidates': [
+                    {'url': 'https://cdn.ig/slide2_thumb.jpg', 'width': 640, 'height': 640},
+                  ],
+                },
+              },
+              {
+                'image_versions2': {
+                  'candidates': [
+                    {'url': 'https://cdn.ig/slide3.jpg', 'width': 1080, 'height': 1080},
+                  ],
+                },
+              },
+            ],
+          },
+          {
+            'code': 'REEL77777',
+            'media_type': 2,
+            'product_type': 'clips',
+            'video_duration': 45,
+            'user': {'username': 'art_creator'},
+            'caption': {'text': 'Timelapse'},
+            'image_versions2': {
+              'candidates': [
+                {'url': 'https://cdn.ig/reel_cover.jpg', 'width': 720, 'height': 1280},
+              ],
+            },
+            'video_versions': [
+              {'url': 'https://cdn.ig/reel_sd.mp4', 'width': 480},
+              {'url': 'https://cdn.ig/reel_hd.mp4', 'width': 1080},
+            ],
+          },
+        ],
+        fallbackAuthor: 'art_creator',
+      );
+
+      expect(igItems.length, 3);
+      expect(igItems[0].kind, MediaKind.image);
+      expect(igItems[0].badgeLabel, 'Foto');
+      expect(igItems[0].directUrl, 'https://cdn.ig/full_hd.jpg');
+      expect(igItems[0].engine, DownloadEngine.directHttp);
+
+      expect(igItems[1].badgeLabel, '3 Slide');
+      expect(igItems[1].galleryUrls, [
+        'https://cdn.ig/slide1.jpg',
+        'https://cdn.ig/slide2_hd.mp4',
+        'https://cdn.ig/slide3.jpg',
+      ]);
+      expect(igItems[1].engine, DownloadEngine.directHttp);
+
+      expect(igItems[2].kind, MediaKind.video);
+      expect(igItems[2].badgeLabel, 'Reel 0:45');
+      expect(igItems[2].directUrl, 'https://cdn.ig/reel_hd.mp4');
+
+      // 3) X (Twitter) syndication parser: multi-photo upgraded to name=orig + highest-bitrate video
+      expect(
+        DirectExtractors.upgradeTwitterImageToOrig(
+          'https://pbs.twimg.com/media/AbCd123?format=png&name=small',
+        ),
+        'https://pbs.twimg.com/media/AbCd123?format=png&name=orig',
+      );
+      final xItems = DirectExtractors.parseXSyndicationEntries(
+        [
+          {
+            'content': {
+              'tweet': {
+                'id_str': '1800000001',
+                'full_text': 'Two illustrations https://t.co/xyz',
+                'user': {'screen_name': 'pixel_artist'},
+                'extended_entities': {
+                  'media': [
+                    {
+                      'type': 'photo',
+                      'media_url_https': 'https://pbs.twimg.com/media/IMG1.jpg',
+                    },
+                    {
+                      'type': 'photo',
+                      'media_url_https': 'https://pbs.twimg.com/media/IMG2.png',
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          {
+            'content': {
+              'tweet': {
+                'id_str': '1800000002',
+                'full_text': 'Animation clip https://t.co/abc',
+                'user': {'screen_name': 'pixel_artist'},
+                'extended_entities': {
+                  'media': [
+                    {
+                      'type': 'video',
+                      'media_url_https': 'https://pbs.twimg.com/ext_tw_video_thumb/thumb.jpg',
+                      'video_info': {
+                        'duration_millis': 32000,
+                        'variants': [
+                          {
+                            'content_type': 'application/x-mpegURL',
+                            'url': 'https://video.twimg.com/pl.m3u8',
+                          },
+                          {
+                            'content_type': 'video/mp4',
+                            'bitrate': 832000,
+                            'url': 'https://video.twimg.com/low.mp4',
+                          },
+                          {
+                            'content_type': 'video/mp4',
+                            'bitrate': 2176000,
+                            'url': 'https://video.twimg.com/hd.mp4',
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        ],
+        fallbackHandle: 'pixel_artist',
+      );
+
+      expect(xItems.length, 2);
+      expect(xItems[0].title, 'Two illustrations');
+      expect(xItems[0].kind, MediaKind.image);
+      expect(xItems[0].badgeLabel, '2 Foto');
+      expect(xItems[0].galleryUrls, [
+        'https://pbs.twimg.com/media/IMG1.jpg?name=orig',
+        'https://pbs.twimg.com/media/IMG2.png?name=orig',
+      ]);
+
+      expect(xItems[1].title, 'Animation clip');
+      expect(xItems[1].kind, MediaKind.video);
+      expect(xItems[1].badgeLabel, '0:32');
+      expect(xItems[1].directUrl, 'https://video.twimg.com/hd.mp4');
+    });
   });
 }

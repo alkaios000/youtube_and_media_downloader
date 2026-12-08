@@ -228,7 +228,107 @@ class MediaExtractorService {
     final cleanUrl = detection.cleanUrl;
     final platform = detection.platform;
 
-    // 1. Try yt-dlp --flat-playlist without any artificial cap (loads ALL items!)
+    // 1. Instagram Profile: ALWAYS use full profile extractors FIRST (photos +
+    //    multi-slide carousels + Reels!). Do NOT run yt-dlp first because yt-dlp
+    //    skips ALL photo/carousel posts and returns Reels only!
+    if (platform == MediaPlatform.instagram) {
+      final handle = detection.usernameHint?.replaceFirst('@', '').trim() ?? '';
+      if (handle.isNotEmpty) {
+        final igCookie = await _safeCookieHeader('https://www.instagram.com/');
+        final directProfile = await _direct.extractInstagramProfile(
+          cleanUrl,
+          handle,
+          cookieHeader: igCookie,
+        );
+        if (directProfile != null && directProfile.selectableItems.isNotEmpty) {
+          return directProfile;
+        }
+      }
+
+      var igLoginRequired = false;
+      try {
+        final sniffed = await bridge.sniffProfileItems(
+          url: cleanUrl,
+          platform: 'instagram',
+          timeoutMs: 42000,
+        );
+        igLoginRequired = sniffed.loginRequired;
+        final fromSniff = _buildProfileFromSniff(
+          originalUrl: cleanUrl,
+          platform: MediaPlatform.instagram,
+          sniffed: sniffed,
+          usernameHint: detection.usernameHint,
+        );
+        if (fromSniff != null && fromSniff.selectableItems.isNotEmpty) {
+          return fromSniff;
+        }
+      } catch (_) {}
+
+      // Last resort only if both full-profile paths yielded nothing
+      try {
+        final rawJson = await bridge.extractProfileItems(
+          url: cleanUrl,
+          cookiesPath: cookiesPath,
+        );
+        final parsed = parseYtDlpFlatPlaylistJson(
+          rawJson,
+          cleanUrl,
+          platform,
+          usernameHint: detection.usernameHint,
+        );
+        if (parsed != null && parsed.selectableItems.isNotEmpty) {
+          return parsed;
+        }
+      } catch (_) {}
+
+      throw Exception(
+        igLoginRequired
+            ? 'Instagram memerlukan login untuk memuat seluruh postingan foto, carousel & Reel profil ini. Tekan "Login Browser Instagram" sekali saja, lalu ulangi.'
+            : 'Gagal memuat postingan profil Instagram. Pastikan akun publik atau tekan "Login Browser Instagram" sekali saja, lalu ulangi.',
+      );
+    }
+
+    // 2. X (Twitter) Profile: open `/media` in Chromium WebView with live
+    //    `UserMedia` GraphQL interception (gets ALL photos, multi-photo tweets,
+    //    GIFs & videos!), with public syndication timeline fallback when logged out.
+    if (platform == MediaPlatform.x) {
+      final handle = detection.usernameHint?.replaceFirst('@', '').trim() ?? '';
+      var xLoginRequired = false;
+
+      try {
+        final sniffed = await bridge.sniffProfileItems(
+          url: cleanUrl,
+          platform: 'x',
+          timeoutMs: 45000,
+        );
+        xLoginRequired = sniffed.loginRequired;
+        final fromSniff = _buildProfileFromSniff(
+          originalUrl: cleanUrl,
+          platform: MediaPlatform.x,
+          sniffed: sniffed,
+          usernameHint: detection.usernameHint,
+        );
+        if (fromSniff != null && fromSniff.selectableItems.isNotEmpty) {
+          return fromSniff;
+        }
+      } catch (_) {}
+
+      // Public timeline fallback (works for many public accounts even before logging in!)
+      if (handle.isNotEmpty) {
+        final pubX = await _direct.extractXProfilePublic(cleanUrl, handle);
+        if (pubX != null && pubX.selectableItems.isNotEmpty) {
+          return pubX;
+        }
+      }
+
+      throw Exception(
+        xLoginRequired
+            ? 'X (Twitter) memblokir tab Media profil tanpa login. Tekan tombol "Login Browser X (Twitter)" sekali saja, lalu ulangi untuk memuat seluruh foto & video.'
+            : 'Gagal memuat foto & video dari profil X (Twitter). Tekan tombol "Login Browser X (Twitter)" sekali saja (atau pastikan akun publik), lalu ulangi.',
+      );
+    }
+
+    // 3. YouTube / TikTok / Facebook / Douyin: try yt-dlp --flat-playlist first
     try {
       final rawJson = await bridge.extractProfileItems(
         url: cleanUrl,
@@ -245,7 +345,7 @@ class MediaExtractorService {
       }
     } catch (_) {}
 
-    // 2. TikTok profile fallback chain:
+    // 4. TikTok profile fallback chain:
     //    (a) Native Android Chromium WebView Profile Scraper (scrolls real TikTok page -> ALL reels/videos!)
     //    (b) Direct SSR HTML hydration fallback
     //    (c) TikWM fallback (if reachable)
@@ -288,26 +388,6 @@ class MediaExtractorService {
       }
     }
 
-    // 3. Instagram / X WebView Profile Scraper fallback when yt-dlp cannot fetch profile
-    if (platform == MediaPlatform.instagram || platform == MediaPlatform.x) {
-      try {
-        final sniffed = await bridge.sniffProfileItems(
-          url: cleanUrl,
-          platform: platform.name,
-          timeoutMs: 28000,
-        );
-        final fromSniff = _buildProfileFromSniff(
-          originalUrl: cleanUrl,
-          platform: platform,
-          sniffed: sniffed,
-          usernameHint: detection.usernameHint,
-        );
-        if (fromSniff != null && fromSniff.selectableItems.isNotEmpty) {
-          return fromSniff;
-        }
-      } catch (_) {}
-    }
-
     throw Exception(
       'Gagal memuat daftar media dari profil ${platform.label}. Pastikan akun bersifat publik atau login lewat Pengaturan -> Login Browser (${platform.label}) terlebih dahulu.',
     );
@@ -325,28 +405,49 @@ class MediaExtractorService {
             : (usernameHint ?? platform.label))
         .replaceFirst('@', '')
         .trim();
+    final sharedHeaders = <String, String>{
+      if (sniffed.userAgent.isNotEmpty) 'User-Agent': sniffed.userAgent,
+      if (sniffed.cookies.isNotEmpty) 'Cookie': sniffed.cookies,
+      if (platform == MediaPlatform.instagram)
+        'Referer': 'https://www.instagram.com/'
+      else if (platform == MediaPlatform.x)
+        'Referer': 'https://x.com/',
+    };
+
     final items = <SelectableMediaItem>[];
     for (int i = 0; i < sniffed.items.length; i++) {
       final raw = sniffed.items[i];
       final isImg = raw.kind.toLowerCase() == 'image';
+      final hasDirect = raw.mediaUrls.isNotEmpty;
+      final firstDirect = hasDirect ? raw.mediaUrls.first : null;
+      final ext = firstDirect != null
+          ? _guessExtFromDirectUrl(firstDirect, isImg ? 'jpg' : 'mp4')
+          : (isImg ? 'jpg' : 'mp4');
       items.add(
         SelectableMediaItem(
           id: 'sniff_prof_${platform.name}_${raw.id.isNotEmpty ? raw.id : i}',
           title: raw.title.isNotEmpty ? raw.title : '${platform.label}_${raw.id}',
           thumbnailUrl: raw.thumbnail.startsWith('http') ? raw.thumbnail : null,
+          directUrl: firstDirect,
+          galleryUrls: raw.mediaUrls,
           sourcePostUrl: raw.url,
-          extension: isImg ? 'jpg' : 'mp4',
+          extension: ext,
           kind: isImg ? MediaKind.image : MediaKind.video,
-          engine: DownloadEngine.ytDlp,
+          engine: hasDirect ? DownloadEngine.directHttp : DownloadEngine.ytDlp,
+          headers: sharedHeaders,
           badgeLabel: raw.badge.isNotEmpty ? raw.badge : '#${i + 1}',
           author: raw.author.isNotEmpty ? raw.author : creator,
         ),
       );
     }
 
-    final profileUrl = sniffed.finalUrl.startsWith('http')
-        ? sniffed.finalUrl
-        : originalUrl;
+    final profileUrl = (platform == MediaPlatform.x && creator.isNotEmpty)
+        ? 'https://x.com/$creator'
+        : (platform == MediaPlatform.instagram && creator.isNotEmpty)
+            ? 'https://www.instagram.com/$creator/'
+            : (sniffed.finalUrl.startsWith('http')
+                ? sniffed.finalUrl
+                : originalUrl);
 
     return MediaInfo(
       originalUrl: profileUrl,
@@ -357,12 +458,28 @@ class MediaExtractorService {
           .map((e) => e.thumbnailUrl)
           .whereType<String>()
           .firstOrNull,
+      thumbnailHeaders: sharedHeaders,
       extractorLabel: '${platform.label} Browser Profil',
       options: const [],
       selectableItems: items,
       isBulkProfile: true,
       creatorProfileUrl: profileUrl,
     );
+  }
+
+  String _guessExtFromDirectUrl(String url, String fallback) {
+    final lower = url.toLowerCase();
+    if (lower.contains('.mp4') || lower.contains('video.twimg.com')) return 'mp4';
+    if (lower.contains('.webm')) return 'webm';
+    if (lower.contains('format=png') || lower.contains('.png')) return 'png';
+    if (lower.contains('format=webp') || lower.contains('.webp')) return 'webp';
+    if (lower.contains('format=jpg') ||
+        lower.contains('format=jpeg') ||
+        lower.contains('.jpg') ||
+        lower.contains('.jpeg')) {
+      return 'jpg';
+    }
+    return fallback;
   }
 
   MediaInfo? parseYtDlpFlatPlaylistJson(

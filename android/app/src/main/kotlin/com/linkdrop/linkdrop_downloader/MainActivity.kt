@@ -548,6 +548,7 @@ class MainActivity : FlutterActivity() {
                                 "facebook" to sniffer.hasPlatformCookies("facebook"),
                                 "pixiv" to sniffer.hasPlatformCookies("pixiv"),
                                 "tiktok" to sniffer.hasPlatformCookies("tiktok"),
+                                "x" to sniffer.hasPlatformCookies("x"),
                             )
                             runOnUiThread { result.success(status) }
                         }.start()

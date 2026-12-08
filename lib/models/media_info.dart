@@ -41,6 +41,7 @@ class SelectableMediaItem {
   final String title;
   final String? thumbnailUrl;
   final String? directUrl;
+  final List<String> galleryUrls;
   final String? sourcePostUrl;
   final String extension;
   final MediaKind kind;
@@ -74,6 +75,7 @@ class SelectableMediaItem {
     required this.engine,
     this.thumbnailUrl,
     this.directUrl,
+    this.galleryUrls = const [],
     this.sourcePostUrl,
     this.headers = const {},
     this.badgeLabel = '',
@@ -153,6 +155,7 @@ class MediaFormatOption {
   bool get isAudio => kind == MediaKind.audio;
   bool get isImage => kind == MediaKind.image;
   bool get isMultiImage => kind == MediaKind.image && galleryUrls.length > 1;
+  bool get isMultiFile => galleryUrls.length > 1;
 
   String get mimeType {
     switch (extension.toLowerCase()) {
