@@ -886,7 +886,9 @@ class StorageService {
       for (final entry in map['albumMetadata'] as List) {
         if (entry is Map) {
           final meta = AlbumMetadata.fromJson(Map<String, dynamic>.from(entry));
-          if (meta.albumFolder.isNotEmpty && meta.tags.isNotEmpty) {
+          if (meta.albumFolder.isNotEmpty &&
+              (meta.tags.isNotEmpty ||
+                  (meta.pixivIllustId?.isNotEmpty ?? false))) {
             albumMeta[meta.lookupKey] = meta;
           }
         }

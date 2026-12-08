@@ -50,8 +50,6 @@ class SettingsScreen extends StatelessWidget {
                 child: Column(
                   children: [
                     _SettingsMenuTile(
-                      icon: Icons.speed_rounded,
-                      iconColor: const Color(0xFF38BDF8),
                       title: 'Unduhan & Rate Limiting',
                       subtitle:
                           'Maks ${settings.maxConcurrentAlbums} album bersamaan • ${settings.rateLimitLabel}',
@@ -60,10 +58,8 @@ class SettingsScreen extends StatelessWidget {
                         _DownloadRateLimitSubmenu(manager: manager),
                       ),
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     _SettingsMenuTile(
-                      icon: Icons.public_rounded,
-                      iconColor: const Color(0xFFA855F7),
                       title: 'Akun & Login Platform',
                       subtitle: sessions > 0
                           ? '$sessions/5 login browser aktif${settings.hasCookies ? ' • Cookies manual' : ''}'
@@ -78,10 +74,8 @@ class SettingsScreen extends StatelessWidget {
                         );
                       },
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     _SettingsMenuTile(
-                      icon: Icons.palette_outlined,
-                      iconColor: const Color(0xFFF59E0B),
                       title: 'Tampilan & Umum',
                       subtitle:
                           '${_themeLabel(settings.themeMode)} • Clipboard ${settings.clipboardAutoDetect ? 'aktif' : 'nonaktif'}',
@@ -90,12 +84,11 @@ class SettingsScreen extends StatelessWidget {
                         _AppearanceGeneralSubmenu(manager: manager),
                       ),
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     _SettingsMenuTile(
-                      icon: Icons.visibility_outlined,
-                      iconColor: const Color(0xFFEC4899),
                       title: 'Visibilitas Konten',
                       badgeLabel: 'BARU',
+                      badgeColor: const Color(0xFFEC4899),
                       subtitle: settings.contentVisibilitySummary,
                       onTap: () async {
                         if (settings.isSecurityLockActive) {
@@ -114,15 +107,14 @@ class SettingsScreen extends StatelessWidget {
                         );
                       },
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     _SettingsMenuTile(
-                      icon: Icons.security_rounded,
-                      iconColor: settings.isSecurityLockActive ||
+                      title: 'Keamanan & Privasi',
+                      badgeLabel: 'BARU',
+                      badgeColor: settings.isSecurityLockActive ||
                               settings.secureScreenEnabled
                           ? const Color(0xFF22C55E)
                           : const Color(0xFF6366F1),
-                      title: 'Keamanan & Privasi',
-                      badgeLabel: 'BARU',
                       subtitle: settings.isSecurityLockActive
                           ? 'Kunci aktif (${settings.appLockScope == 'vault' ? 'Brankas File' : 'Seluruh App'})${settings.secureScreenEnabled ? ' • Anti-Preview' : ''}'
                           : (settings.secureScreenEnabled
@@ -145,11 +137,9 @@ class SettingsScreen extends StatelessWidget {
                 child: Column(
                   children: [
                     _SettingsMenuTile(
-                      icon: Icons.import_export_rounded,
-                      iconColor: const Color(0xFF14B8A6),
                       title: 'Backup, Migrasi & Data',
                       subtitle:
-                          '${manager.downloadedMarkers.length} penanda • ${manager.creatorProfiles.length} artis • Cache ${manager.cacheBytes > 0 ? formatBytes(manager.cacheBytes) : 'bersih'}',
+                          '${manager.curatedKeptFilesCount} kurasi • ${manager.downloadedMarkers.length} penanda • ${manager.creatorProfiles.length} artis',
                       onTap: () {
                         manager.refreshStorageInfo();
                         _openSubmenu(
@@ -158,13 +148,8 @@ class SettingsScreen extends StatelessWidget {
                         );
                       },
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     _SettingsMenuTile(
-                      icon: Icons.memory_rounded,
-                      iconColor: (manager.permissionStatus.granted &&
-                              manager.permissionStatus.allFilesGranted)
-                          ? const Color(0xFF22C55E)
-                          : const Color(0xFFF59E0B),
                       title: 'Mesin & Izin Sistem',
                       subtitle:
                           'yt-dlp ${engine.version} • Anti-Hilang ${manager.permissionStatus.allFilesGranted ? 'aktif' : 'belum aktif'}',
@@ -196,35 +181,25 @@ class SettingsScreen extends StatelessWidget {
 }
 
 class _SettingsMenuTile extends StatelessWidget {
-  final IconData icon;
-  final Color iconColor;
   final String title;
   final String subtitle;
   final String? badgeLabel;
+  final Color? badgeColor;
   final VoidCallback onTap;
 
   const _SettingsMenuTile({
-    required this.icon,
-    required this.iconColor,
     required this.title,
     required this.subtitle,
     required this.onTap,
     this.badgeLabel,
+    this.badgeColor,
   });
 
   @override
   Widget build(BuildContext context) {
+    final accent = badgeColor ?? Theme.of(context).colorScheme.primary;
     return ListTile(
       contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      leading: Container(
-        width: 40,
-        height: 40,
-        decoration: BoxDecoration(
-          color: iconColor.withValues(alpha: 0.14),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Icon(icon, color: iconColor, size: 22),
-      ),
       title: Row(
         children: [
           Flexible(
@@ -240,16 +215,16 @@ class _SettingsMenuTile extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
-                color: iconColor.withValues(alpha: 0.18),
+                color: accent.withValues(alpha: 0.16),
                 borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: iconColor.withValues(alpha: 0.45)),
+                border: Border.all(color: accent.withValues(alpha: 0.42)),
               ),
               child: Text(
                 badgeLabel!,
                 style: TextStyle(
                   fontSize: 9.5,
                   fontWeight: FontWeight.w800,
-                  color: iconColor,
+                  color: accent,
                 ),
               ),
             ),
@@ -261,7 +236,6 @@ class _SettingsMenuTile extends StatelessWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
-      trailing: const Icon(Icons.chevron_right_rounded),
       onTap: onTap,
     );
   }
@@ -297,11 +271,6 @@ class _DownloadRateLimitSubmenu extends StatelessWidget {
                     children: [
                       Row(
                         children: [
-                          Icon(
-                            Icons.layers_rounded,
-                            color: theme.colorScheme.primary,
-                          ),
-                          const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               'Maksimal Album Bersamaan',
@@ -382,22 +351,11 @@ class _DownloadRateLimitSubmenu extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.timer_outlined,
-                            color: theme.colorScheme.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              'Jeda Rate Limit Antar Album',
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
+                      Text(
+                        'Jeda Rate Limit Antar Album',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                       const SizedBox(height: 6),
                       Text(
@@ -437,15 +395,12 @@ class _DownloadRateLimitSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.high_quality_rounded),
                       title: const Text('Kualitas Default (Unduh Cepat)'),
                       subtitle: Text(settings.defaultQuality.label),
-                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => _pickDefaultQuality(context, manager),
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
-                      secondary: const Icon(Icons.speed_rounded),
                       title: const Text('Akselerasi Multi-Koneksi (Aria2c)'),
                       subtitle: const Text(
                         'Aktifkan untuk video besar (matikan jika ada error segmen)',
@@ -467,7 +422,6 @@ class _DownloadRateLimitSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     SwitchListTile(
-                      secondary: const Icon(Icons.delete_outline_rounded),
                       title: const Text('Tempat Sampah (Trash) & Undo'),
                       subtitle: const Text(
                         'Foto/video yang dihapus (termasuk Fast Delete) dipindah sementara ke Sampah agar bisa di-Urungkan',
@@ -517,14 +471,12 @@ class _DownloadRateLimitSubmenu extends StatelessWidget {
                       ),
                       const Divider(height: 1),
                       ListTile(
-                        leading: const Icon(Icons.restore_from_trash_rounded),
                         title: const Text('Buka Tempat Sampah'),
                         subtitle: Text(
                           manager.trashCount > 0
                               ? '${manager.trashCount} item menunggu di Sampah'
                               : 'Tempat Sampah kosong',
                         ),
-                        trailing: const Icon(Icons.chevron_right_rounded),
                         onTap: () => Navigator.of(context).push(
                           MaterialPageRoute<void>(
                             builder: (_) => TrashScreen(manager: manager),
@@ -579,7 +531,6 @@ class _AccountsLoginSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     const ListTile(
-                      leading: Icon(Icons.public_rounded),
                       title: Text('Login Browser 1-Tap'),
                       subtitle: Text(
                         'Login sekali di aplikasi agar profil, Reel, karya R-18 & Ugoira terbuka penuh',
@@ -679,7 +630,6 @@ class _AccountsLoginSubmenu extends StatelessWidget {
                       const Divider(height: 1),
                       ListTile(
                         dense: true,
-                        leading: const Icon(Icons.logout_rounded, size: 20),
                         title: const Text('Hapus Semua Sesi Browser'),
                         onTap: () async {
                           await manager.clearBrowserSessions();
@@ -687,7 +637,6 @@ class _AccountsLoginSubmenu extends StatelessWidget {
                           showTopToast(
                             context,
                             'Semua sesi login browser dihapus.',
-                            icon: Icons.logout_rounded,
                           );
                         },
                       ),
@@ -701,14 +650,12 @@ class _AccountsLoginSubmenu extends StatelessWidget {
               Card(
                 clipBehavior: Clip.antiAlias,
                 child: ListTile(
-                  leading: const Icon(Icons.cookie_outlined),
                   title: const Text('Cookies Browser Manual (Opsional)'),
                   subtitle: Text(
                     settings.hasCookies
                         ? 'Cookies aktif — digunakan untuk konten login/privat'
                         : 'Format Netscape cookies.txt untuk konten privat/terbatas usia',
                   ),
-                  trailing: const Icon(Icons.edit_outlined),
                   onTap: () => _openCookiesDialog(context, manager),
                 ),
               ),
@@ -735,33 +682,20 @@ class _BackupDataSubmenu extends StatelessWidget {
       body: ListenableBuilder(
         listenable: manager,
         builder: (context, _) {
-          final theme = Theme.of(context);
+          final status = manager.computeCuratedCatalogStatus();
           return ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
             children: [
               Card(
                 clipBehavior: Clip.antiAlias,
                 child: ListTile(
-                  leading: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF22C55E).withValues(alpha: 0.15),
-                      borderRadius: BorderRadius.circular(11),
-                    ),
-                    child: const Icon(
-                      Icons.bookmarks_rounded,
-                      color: Color(0xFF22C55E),
-                    ),
-                  ),
                   title: const Text(
                     'Katalog Kurasi & Pulihkan Terpilih',
                     style: TextStyle(fontWeight: FontWeight.w700),
                   ),
                   subtitle: Text(
-                    '${manager.curatedKeptFilesCount} foto pilihan (${manager.curatedKeptWorksCount} album) tercatat — yang dihapus tidak akan diunduh ulang',
+                    '${status.keptFilesCount} media pilihan (${status.keptWorksCount} album) tercatat • ${status.excludedMarkersCount} item dihapus/skip otomatis dilewati',
                   ),
-                  trailing: const Icon(Icons.chevron_right_rounded),
                   onTap: () => Navigator.of(context).push<void>(
                     MaterialPageRoute<void>(
                       builder: (_) => CuratedCatalogScreen(manager: manager),
@@ -777,42 +711,60 @@ class _BackupDataSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: Icon(
-                        Icons.import_export_rounded,
-                        color: theme.colorScheme.primary,
+                      title: const Text(
+                        'Ekspor & Impor Full Migrasi (.json)',
+                        style: TextStyle(fontWeight: FontWeight.w700),
                       ),
-                      title: const Text('Ekspor & Impor Pengaturan'),
-                      subtitle: Text(
-                        '${manager.curatedKeptFilesCount} foto kurasi • ${manager.downloadedMarkers.length} penanda • ${manager.creatorProfiles.length} link artis',
+                      subtitle: const Text(
+                        'Mencakup seluruh media pilihan (kurasi), penanda selesai/hapus/skip, tag album, rating Ecchi/NSFW, link profil artis, pengaturan & riwayat tanpa kehilangan.',
                       ),
                     ),
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                      child: Column(
+                        children: [
+                          _InfoLine(
+                            label: 'Media tersimpan (diunduh saat migrasi)',
+                            value: '${status.keptFilesCount} file (${status.keptWorksCount} karya)',
+                          ),
+                          _InfoLine(
+                            label: 'Ditandai selesai / dihapus (dilewati)',
+                            value: '${status.excludedMarkersCount} item',
+                          ),
+                          _InfoLine(
+                            label: 'Tag album tersimpan',
+                            value: '${manager.albumMetadataMap.length} album',
+                          ),
+                          _InfoLine(
+                            label: 'Rating manual Ecchi / NSFW',
+                            value: '${manager.photoRatingsMap.length} foto',
+                          ),
+                          _InfoLine(
+                            label: 'Link profil artis',
+                            value: '${manager.creatorProfiles.length} profil',
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                       child: Column(
                         children: [
                           Row(
                             children: [
                               Expanded(
-                                child: FilledButton.tonalIcon(
+                                child: FilledButton.tonal(
                                   onPressed: () =>
                                       _exportBackupFile(context, manager),
-                                  icon: const Icon(
-                                    Icons.file_upload_outlined,
-                                    size: 18,
-                                  ),
-                                  label: const Text('Ekspor (.json)'),
+                                  child: const Text('Ekspor (.json)'),
                                 ),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
-                                child: FilledButton.tonalIcon(
+                                child: FilledButton.tonal(
                                   onPressed: () =>
                                       _importBackupFile(context, manager),
-                                  icon: const Icon(
-                                    Icons.file_download_outlined,
-                                    size: 18,
-                                  ),
-                                  label: const Text('Impor (.json)'),
+                                  child: const Text('Impor (.json)'),
                                 ),
                               ),
                             ],
@@ -821,26 +773,18 @@ class _BackupDataSubmenu extends StatelessWidget {
                           Row(
                             children: [
                               Expanded(
-                                child: OutlinedButton.icon(
+                                child: OutlinedButton(
                                   onPressed: () =>
                                       _copyBackupJson(context, manager),
-                                  icon: const Icon(
-                                    Icons.content_copy_rounded,
-                                    size: 16,
-                                  ),
-                                  label: const Text('Salin JSON'),
+                                  child: const Text('Salin JSON'),
                                 ),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
-                                child: OutlinedButton.icon(
+                                child: OutlinedButton(
                                   onPressed: () =>
                                       _openPasteBackupDialog(context, manager),
-                                  icon: const Icon(
-                                    Icons.content_paste_go_rounded,
-                                    size: 16,
-                                  ),
-                                  label: const Text('Tempel JSON'),
+                                  child: const Text('Tempel JSON'),
                                 ),
                               ),
                             ],
@@ -850,12 +794,10 @@ class _BackupDataSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: const Icon(Icons.menu_book_outlined),
                       title: const Text('Panduan Migrasi Data ke HP Baru'),
                       subtitle: const Text(
-                        'Langkah pindah pengaturan, file publik & Brankas Privat Pixiv',
+                        'Langkah pindah Full JSON, pulihkan media terpilih & Brankas Privat',
                       ),
-                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => _showMigrationGuideSheet(context),
                     ),
                   ],
@@ -869,7 +811,6 @@ class _BackupDataSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.bookmark_added_outlined),
                       title: const Text('Penandaan Sudah Diunduh'),
                       subtitle: Text(
                         manager.downloadedMarkers.isNotEmpty
@@ -885,7 +826,6 @@ class _BackupDataSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: const Icon(Icons.cleaning_services_outlined),
                       title: const Text('Bersihkan Cache Sementara'),
                       subtitle: Text(
                         manager.cacheBytes > 0
@@ -932,15 +872,12 @@ class _AppearanceGeneralSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: const Icon(Icons.palette_outlined),
                       title: const Text('Tema Aplikasi'),
                       subtitle: Text(_themeLabel(settings.themeMode)),
-                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => _pickThemeMode(context, manager),
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
-                      secondary: const Icon(Icons.content_paste_search_rounded),
                       title: const Text('Deteksi Otomatis Clipboard'),
                       subtitle: const Text(
                         'Tampilkan banner cepat saat ada link media tersalin',
@@ -952,13 +889,8 @@ class _AppearanceGeneralSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: const Icon(
-                        Icons.visibility_outlined,
-                        color: Color(0xFFEC4899),
-                      ),
                       title: const Text('Visibilitas Konten'),
                       subtitle: Text(settings.contentVisibilitySummary),
-                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => Navigator.of(context).push<void>(
                         MaterialPageRoute<void>(
                           builder: (_) =>
@@ -1014,7 +946,6 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     CheckboxListTile(
-                      secondary: _ratingIconBox(ContentRating.normal),
                       title: Row(
                         children: [
                           Text(
@@ -1035,9 +966,8 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
                         settings.copyWith(showNormalContent: v ?? true),
                       ),
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     CheckboxListTile(
-                      secondary: _ratingIconBox(ContentRating.ecchi),
                       title: Row(
                         children: [
                           Text(
@@ -1058,9 +988,8 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
                         settings.copyWith(showEcchiContent: v ?? true),
                       ),
                     ),
-                    const Divider(height: 1, indent: 68),
+                    const Divider(height: 1, indent: 16, endIndent: 16),
                     CheckboxListTile(
-                      secondary: _ratingIconBox(ContentRating.nsfw),
                       title: Row(
                         children: [
                           Text(
@@ -1088,7 +1017,7 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
               Row(
                 children: [
                   Expanded(
-                    child: FilledButton.tonalIcon(
+                    child: FilledButton.tonal(
                       onPressed: settings.showsAllContentRatings
                           ? null
                           : () => manager.updateSettings(
@@ -1098,13 +1027,12 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
                                   showNsfwContent: true,
                                 ),
                               ),
-                      icon: const Icon(Icons.done_all_rounded, size: 18),
-                      label: const Text('Tampilkan Semua'),
+                      child: const Text('Tampilkan Semua'),
                     ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: OutlinedButton.icon(
+                    child: OutlinedButton(
                       onPressed: (settings.showNormalContent &&
                               !settings.showEcchiContent &&
                               !settings.showNsfwContent)
@@ -1116,8 +1044,7 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
                                   showNsfwContent: false,
                                 ),
                               ),
-                      icon: const Icon(Icons.shield_outlined, size: 18),
-                      label: const Text('Biasa Saja'),
+                      child: const Text('Biasa Saja'),
                     ),
                   ),
                 ],
@@ -1126,18 +1053,6 @@ class _ContentVisibilitySubmenu extends StatelessWidget {
           );
         },
       ),
-    );
-  }
-
-  Widget _ratingIconBox(ContentRating rating) {
-    return Container(
-      width: 38,
-      height: 38,
-      decoration: BoxDecoration(
-        color: rating.color.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Icon(rating.icon, color: rating.color, size: 20),
     );
   }
 
@@ -1188,20 +1103,11 @@ class _EngineSystemSubmenu extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(
-                        children: [
-                          Icon(
-                            Icons.memory_rounded,
-                            color: theme.colorScheme.primary,
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            'Engine Unduhan (yt-dlp + FFmpeg)',
-                            style: theme.textTheme.titleSmall?.copyWith(
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                        ],
+                      Text(
+                        'Engine Unduhan (yt-dlp + FFmpeg)',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                       const SizedBox(height: 12),
                       _InfoLine(label: 'Versi yt-dlp', value: engine.version),
@@ -1243,21 +1149,11 @@ class _EngineSystemSubmenu extends StatelessWidget {
                       const SizedBox(height: 12),
                       SizedBox(
                         width: double.infinity,
-                        child: FilledButton.icon(
+                        child: FilledButton(
                           onPressed: manager.isUpdatingEngine
                               ? null
                               : () => _updateEngine(context, manager),
-                          icon: manager.isUpdatingEngine
-                              ? const SizedBox(
-                                  width: 17,
-                                  height: 17,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Icon(Icons.system_update_alt_rounded),
-                          label: Text(
+                          child: Text(
                             manager.isUpdatingEngine
                                 ? 'Memperbarui yt-dlp...'
                                 : 'Perbarui Engine yt-dlp',
@@ -1284,14 +1180,6 @@ class _EngineSystemSubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     ListTile(
-                      leading: Icon(
-                        manager.permissionStatus.granted
-                            ? Icons.verified_user_outlined
-                            : Icons.shield_outlined,
-                        color: manager.permissionStatus.granted
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B),
-                      ),
                       title: const Text('Izin Penyimpanan & Media'),
                       subtitle: Text(
                         manager.permissionStatus.granted
@@ -1318,19 +1206,11 @@ class _EngineSystemSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: Icon(
-                        manager.permissionStatus.allFilesGranted
-                            ? Icons.lock_person_rounded
-                            : Icons.admin_panel_settings_outlined,
-                        color: manager.permissionStatus.allFilesGranted
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B),
-                      ),
                       title: const Text('Penyimpanan Anti-Hilang (Akses Semua File)'),
                       subtitle: Text(
                         manager.permissionStatus.allFilesGranted
-                            ? 'Aktif — Brankas Privat Pixiv & seluruh pengaturan tersimpan di Documents/.all_download_vault (tahan uninstall & flutter run)'
-                            : 'Belum aktif — aktifkan agar foto Privat Pixiv, penanda, tag album, rating & pengaturan otomatis bertahan saat uninstall / install ulang',
+                            ? 'Aktif — Brankas Privat & seluruh pengaturan tersimpan di Documents/.all_download_vault (tahan uninstall & flutter run)'
+                            : 'Belum aktif — aktifkan agar file Privat, penanda, tag album, rating & pengaturan otomatis bertahan saat uninstall / install ulang',
                       ),
                       trailing: FilledButton.tonal(
                         onPressed: () async {
@@ -1345,13 +1225,6 @@ class _EngineSystemSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
-                      secondary: Icon(
-                        Icons.notifications_active_outlined,
-                        color: (settings.notificationsEnabled &&
-                                manager.permissionStatus.notificationGranted)
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B),
-                      ),
                       title: const Text('Notifikasi & Layanan Latar Belakang'),
                       subtitle: Text(
                         !manager.permissionStatus.notificationGranted
@@ -1382,14 +1255,6 @@ class _EngineSystemSubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: Icon(
-                        manager.permissionStatus.batteryOptimizationIgnored
-                            ? Icons.battery_charging_full_rounded
-                            : Icons.battery_alert_rounded,
-                        color: manager.permissionStatus.batteryOptimizationIgnored
-                            ? const Color(0xFF22C55E)
-                            : const Color(0xFFF59E0B),
-                      ),
                       title: const Text('Anti-Kill Baterai (MIUI / HyperOS)'),
                       subtitle: Text(
                         manager.permissionStatus.batteryOptimizationIgnored
@@ -1443,14 +1308,6 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     SwitchListTile(
-                      secondary: Icon(
-                        settings.isSecurityLockActive
-                            ? Icons.lock_rounded
-                            : Icons.lock_open_rounded,
-                        color: settings.isSecurityLockActive
-                            ? const Color(0xFF22C55E)
-                            : theme.colorScheme.onSurfaceVariant,
-                      ),
                       title: const Text('Kunci Keamanan Aplikasi / Brankas'),
                       subtitle: Text(
                         settings.isSecurityLockActive
@@ -1510,7 +1367,6 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     ListTile(
-                      leading: const Icon(Icons.pin_outlined),
                       title: Text(
                         settings.hasPinConfigured
                             ? 'Ubah PIN Keamanan'
@@ -1521,7 +1377,6 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                             ? 'PIN sudah terpasang (tersimpan aman di backup anti-hilang)'
                             : 'Buat PIN cadangan jika sidik jari tidak tersedia',
                       ),
-                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () async {
                         if (settings.hasPinConfigured &&
                             settings.isSecurityLockActive) {
@@ -1555,7 +1410,6 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     SwitchListTile(
-                      secondary: const Icon(Icons.fingerprint_rounded),
                       title: const Text('Gunakan Sidik Jari / Kunci Layar HP'),
                       subtitle: const Text(
                         'Buka kunci cepat menggunakan sensor sidik jari atau pola/PIN perangkat',
@@ -1624,7 +1478,6 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                 child: Column(
                   children: [
                     SwitchListTile(
-                      secondary: const Icon(Icons.phonelink_lock_rounded),
                       title: const Text('Sembunyikan Preview Recent Apps'),
                       subtitle: const Text(
                         'Aktifkan FLAG_SECURE Android agar layar aplikasi tampil kosong di Recent Apps dan mencegah tangkapan layar tidak sengaja',
@@ -1635,11 +1488,10 @@ class _SecurityPrivacySubmenu extends StatelessWidget {
                       ),
                     ),
                     const Divider(height: 1),
-                    ListTile(
-                      leading: const Icon(Icons.visibility_off_outlined),
-                      title: const Text('Tips Mode Aman Cepat (Stealth)'),
-                      subtitle: const Text(
-                        'Tekan tahan ikon tab "File" di navigasi bawah kapan saja untuk langsung menyembunyikan seluruh konten Ecchi & NSFW seketika.',
+                    const ListTile(
+                      title: Text('Tips Mode Aman Cepat (Stealth)'),
+                      subtitle: Text(
+                        'Tekan tahan tab "File" di navigasi bawah kapan saja untuk langsung menyembunyikan seluruh konten Ecchi & NSFW seketika.',
                       ),
                     ),
                   ],
@@ -1694,13 +1546,12 @@ Future<void> _copyBackupJson(
   BuildContext context,
   DownloadManager manager,
 ) async {
-  final json = manager.buildBackupJson();
+  final json = await manager.prepareFullMigrationBackupJson();
   await Clipboard.setData(ClipboardData(text: json));
   if (!context.mounted) return;
   showTopToast(
     context,
-    'Data backup JSON disalin ke clipboard.',
-    icon: Icons.copy_rounded,
+    'Full JSON migrasi disalin ke clipboard.',
   );
 }
 
@@ -1745,18 +1596,21 @@ Future<void> _openPasteBackupDialog(
               controller: controller,
               maxLines: 6,
               style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace'),
-              decoration: InputDecoration(
+              decoration: const InputDecoration(
                 hintText: '{"app": "all_download", ...}',
-                suffixIcon: IconButton(
-                  onPressed: () async {
-                    final data = await Clipboard.getData(Clipboard.kTextPlain);
-                    if (data?.text != null) {
-                      controller.text = data!.text!;
-                    }
-                  },
-                  icon: const Icon(Icons.content_paste_rounded, size: 19),
-                  tooltip: 'Tempel',
-                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () async {
+                  final data = await Clipboard.getData(Clipboard.kTextPlain);
+                  if (data?.text != null) {
+                    controller.text = data!.text!;
+                  }
+                },
+                child: const Text('Tempel dari Clipboard'),
               ),
             ),
           ],
@@ -1849,6 +1703,39 @@ Future<void> _confirmAndApplyBackup(
 
   await manager.applyBackup(bundle, merge: mode == 'merge');
   if (!context.mounted) return;
+
+  final status = manager.computeCuratedCatalogStatus();
+  if (status.missingOnDeviceCount > 0) {
+    final openRestore = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Migrasi JSON Berhasil'),
+        content: Text(
+          'Semua pengaturan, tag album, rating foto, dan ${status.excludedMarkersCount} penanda selesai/hapus sudah terpasang.\n\n'
+          'Terdeteksi ${status.missingOnDeviceCount} media pilihan (${status.missingWorksCount} karya) yang belum ada di perangkat ini. Unduh hanya media pilihan sekarang?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Nanti'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Buka Katalog Kurasi'),
+          ),
+        ],
+      ),
+    );
+    if (openRestore == true && context.mounted) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => CuratedCatalogScreen(manager: manager),
+        ),
+      );
+    }
+    return;
+  }
+
   showTopToast(
     context,
     mode == 'merge'
@@ -1890,30 +1777,30 @@ Future<void> _showMigrationGuideSheet(BuildContext context) {
           const SizedBox(height: 16),
           const _MigrationStepCard(
             step: '1',
-            title: 'Ekspor Pengaturan & Penanda (.json)',
+            title: 'Ekspor Full Migrasi (.json)',
             body:
-                'Di HP lama, buka Pengaturan → Backup, Migrasi & Data → ketuk "Ekspor (.json)" (atau "Salin JSON"). File backup ini menyimpan pengaturan kualitas/tema/rate limit, seluruh penanda "Sudah Diunduh", daftar link profil artis ("Lanjut Unduh"), serta riwayat & antrean terjeda.',
+                'Di HP lama, buka Pengaturan → Backup, Migrasi & Data → ketuk "Ekspor (.json)". Aplikasi otomatis menyinkronkan koleksi aktif lalu menyimpan seluruh daftar media pilihan (Katalog Kurasi), penanda selesai/hapus/skip, tag album, rating Ecchi/NSFW, status Privat/Publik, link profil artis, dan pengaturan dalam 1 file JSON.',
           ),
           const SizedBox(height: 10),
           const _MigrationStepCard(
             step: '2',
-            title: 'Salin Folder Media Publik',
+            title: 'Pindah Tanpa Bawa File Media (Download Ulang Terpilih)',
             body:
-                'Sambungkan HP lama ke PC/laptop atau gunakan Quick Share / File Manager, lalu salin dua folder ini ke lokasi yang sama persis di HP baru:\n• Pictures/all_download/ (semua foto & video per platform/artis)\n• Music/all_download/ (semua audio MP3)',
+                'Di HP baru, cukup salin 1 file .json tadi → Impor (.json) → Login ulang akun (Pixiv/IG/TikTok bila perlu) → buka Katalog Kurasi → ketuk "Pulihkan". Hanya media yang Anda simpan yang akan diunduh otomatis beserta tag, rating & status Privat/Publik-nya. Semua yang pernah dihapus atau dilewati tetap dianggap selesai (di-skip) sehingga Anda tidak perlu memilah ulang.',
           ),
           const SizedBox(height: 10),
           const _MigrationStepCard(
             step: '3',
-            title: 'Pindahkan Brankas Privat Pixiv',
+            title: 'Atau Pindah File Langsung (Offline Tanpa Download Ulang)',
             body:
-                'Foto Pixiv yang berstatus Privat tersembunyi dari Galeri & WA:\n• Jika Penyimpanan Anti-Hilang (Akses Semua File) aktif, seluruh foto Privat & pengaturan tersimpan otomatis di folder Documents/.all_download_vault/ (tahan uninstall/install ulang di HP yang sama; cukup salin folder ini jika pindah HP).\n• Cara Tanpa PC: Buka tab File → Pixiv → tahan & pilih semua album → ketuk Unlock (pindah ke Pictures/all_download/Pixiv), lalu Kunci kembali di HP baru.',
+                'Jika ingin langsung bawa file offline via PC/Quick Share, salin folder Pictures/all_download/, Music/all_download/, dan Documents/.all_download_vault/ (Brankas Privat) ke lokasi yang sama di HP baru, lalu impor file .json.',
           ),
           const SizedBox(height: 10),
           const _MigrationStepCard(
             step: '4',
-            title: 'Impor Backup di HP Baru',
+            title: 'Catatan Keamanan Akun',
             body:
-                'Pasang aplikasi all_download di HP baru → izinkan akses penyimpanan → buka Pengaturan → Backup, Migrasi & Data → ketuk "Impor (.json)" lalu pilih file backup tadi (pilih Gabung atau Timpa Semua).\n\nCatatan keamanan: Sesi login browser (IG/TikTok/Pixiv) sengaja tidak ikut diekspor demi keamanan akun — cukup login ulang 1 kali di Pengaturan HP baru.',
+                'Sesi login browser (IG/TikTok/Pixiv) sengaja tidak ikut diekspor demi keamanan akun — cukup login ulang 1 kali di menu Akun & Login Platform pada HP baru sebelum menjalankan pemulihan.',
           ),
         ],
       ),
@@ -2012,9 +1899,12 @@ Future<void> _pickDefaultQuality(
             (preset) => ListTile(
               title: Text(preset.label),
               trailing: manager.settings.defaultQuality == preset
-                  ? Icon(
-                      Icons.check_rounded,
-                      color: Theme.of(ctx).colorScheme.primary,
+                  ? Text(
+                      'Aktif',
+                      style: TextStyle(
+                        color: Theme.of(ctx).colorScheme.primary,
+                        fontWeight: FontWeight.w700,
+                      ),
                     )
                   : null,
               onTap: () => Navigator.pop(ctx, preset),
@@ -2053,9 +1943,12 @@ Future<void> _pickThemeMode(
             ListTile(
               title: Text(_themeLabel(mode)),
               trailing: manager.settings.themeMode == mode
-                  ? Icon(
-                      Icons.check_rounded,
-                      color: Theme.of(ctx).colorScheme.primary,
+                  ? Text(
+                      'Aktif',
+                      style: TextStyle(
+                        color: Theme.of(ctx).colorScheme.primary,
+                        fontWeight: FontWeight.w700,
+                      ),
                     )
                   : null,
               onTap: () => Navigator.pop(ctx, mode),
@@ -2147,14 +2040,15 @@ class _LoginChipBtn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return FilledButton.tonalIcon(
-      onPressed: onTap,
-      icon: Icon(
-        active ? Icons.check_circle_rounded : Icons.login_rounded,
-        size: 18,
-      ),
-      label: Text(label),
-    );
+    return active
+        ? FilledButton(
+            onPressed: onTap,
+            child: Text(label),
+          )
+        : FilledButton.tonal(
+            onPressed: onTap,
+            child: Text(label),
+          );
   }
 }
 
@@ -2241,18 +2135,25 @@ class _InfoLine extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: theme.textTheme.bodySmall?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
+          Expanded(
+            child: Text(
+              label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
             ),
           ),
-          const Spacer(),
-          Text(
-            value,
-            style: theme.textTheme.bodySmall?.copyWith(
-              fontWeight: FontWeight.w700,
+          const SizedBox(width: 12),
+          Flexible(
+            flex: 0,
+            child: Text(
+              value,
+              textAlign: TextAlign.end,
+              style: theme.textTheme.bodySmall?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ],

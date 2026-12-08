@@ -280,6 +280,7 @@ class MediaEngineBridge(private val context: Context) {
         useAria2c: Boolean,
         platformFolder: String,
         creatorFolder: String,
+        isPrivate: Boolean = false,
         onSuccess: (Map<String, Any?>) -> Unit,
         onError: (String, String) -> Unit,
     ) {
@@ -416,7 +417,7 @@ class MediaEngineBridge(private val context: Context) {
                     ?: throw (lastError ?: IllegalStateException("File hasil unduhan tidak ditemukan."))
 
                 val initialMime = detectMimeType(primaryFile.name)
-                val preparedFile = if (initialMime.startsWith("video/", ignoreCase = true)) {
+                val preparedFile = if (!isPrivate && initialMime.startsWith("video/", ignoreCase = true)) {
                     emitProgress(taskId, 99.0, 0, "Memperbarui waktu media agar tampil paling atas...")
                     stampFreshVideoMetadata(primaryFile, workDir)
                 } else {
@@ -430,13 +431,24 @@ class MediaEngineBridge(private val context: Context) {
                     primaryFile.name
                 }
                 val mimeType = detectMimeType(finalName)
-                val exported = exportFileToPublicStorage(
-                    sourceFile = preparedFile,
-                    requestedName = finalName,
-                    mimeType = mimeType,
-                    platformFolder = platformFolder,
-                    creatorFolder = creatorFolder,
-                )
+                val exported = if (isPrivate) {
+                    exportFileToPrivateVault(
+                        sourceFile = preparedFile,
+                        requestedName = finalName,
+                        mimeType = mimeType,
+                        platformFolder = platformFolder,
+                        creatorFolder = creatorFolder,
+                        albumFolder = null,
+                    )
+                } else {
+                    exportFileToPublicStorage(
+                        sourceFile = preparedFile,
+                        requestedName = finalName,
+                        mimeType = mimeType,
+                        platformFolder = platformFolder,
+                        creatorFolder = creatorFolder,
+                    )
+                }
 
                 postToMain { onSuccess(exported) }
             } catch (t: Throwable) {
@@ -998,7 +1010,7 @@ class MediaEngineBridge(private val context: Context) {
         albumFolder: String?,
     ): Map<String, Any?> {
         val cleanName = sanitizeFileName(requestedName)
-        val safePlatform = sanitizeFolderSegment(platformFolder, "Pixiv")
+        val safePlatform = sanitizeFolderSegment(platformFolder, "Lainnya")
         val safeCreator = sanitizeFolderSegment(creatorFolder, "Umum")
         val safeAlbum = albumFolder?.takeIf { it.isNotBlank() }?.let {
             sanitizeFolderSegment(it, "")
@@ -1815,6 +1827,92 @@ class MediaEngineBridge(private val context: Context) {
                                 ),
                             )
                         }
+                    }
+                }
+            }
+
+            // Fast deduplicated supplement on Android 10+ when All Files Access is granted:
+            // catches freshly zero-copy unlocked files even before MediaScanner finishes indexing.
+            if (hasAllFilesAccess()) {
+                @Suppress("DEPRECATION")
+                val publicRoots = listOf(
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "all_download") to "Pictures/all_download",
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "all_download") to "Movies/all_download",
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "all_download") to "DCIM/all_download",
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "all_download") to "Music/all_download",
+                    File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "all_download") to "Download/all_download",
+                )
+                for ((root, baseLabel) in publicRoots) {
+                    if (!root.exists()) continue
+                    runCatching {
+                        val rootPath = root.toPath()
+                        Files.walkFileTree(
+                            rootPath,
+                            object : SimpleFileVisitor<Path>() {
+                                override fun preVisitDirectory(
+                                    dir: Path,
+                                    attrs: BasicFileAttributes,
+                                ): FileVisitResult {
+                                    if (dir != rootPath) {
+                                        val dirName = dir.fileName?.toString().orEmpty()
+                                        if (dirName.startsWith(".")) return FileVisitResult.SKIP_SUBTREE
+                                    }
+                                    return FileVisitResult.CONTINUE
+                                }
+
+                                override fun visitFile(
+                                    file: Path,
+                                    attrs: BasicFileAttributes,
+                                ): FileVisitResult {
+                                    if (!attrs.isRegularFile) return FileVisitResult.CONTINUE
+                                    val size = attrs.size()
+                                    if (size <= 0L) return FileVisitResult.CONTINUE
+                                    val name = file.fileName?.toString().orEmpty()
+                                    if (name.isEmpty() || name.startsWith(".")) return FileVisitResult.CONTINUE
+                                    val absPath = file.toString()
+                                    if (!seenPaths.add(absPath)) return FileVisitResult.CONTINUE
+
+                                    val parentPath = file.parent
+                                    val relSub = if (parentPath != null && parentPath != rootPath) {
+                                        runCatching { rootPath.relativize(parentPath).toString().replace('\\', '/') }
+                                            .getOrDefault("")
+                                    } else {
+                                        ""
+                                    }
+                                    val relLabel = if (relSub.isNotEmpty()) "$baseLabel/$relSub" else baseLabel
+                                    val (platformName, creatorName, albumName) = parseFolderHierarchy(relLabel)
+                                    val mime = detectMimeType(name)
+                                    val kind = when {
+                                        mime.startsWith("video/") -> "video"
+                                        mime.startsWith("audio/") -> "audio"
+                                        mime.startsWith("image/") -> "image"
+                                        else -> "video"
+                                    }
+                                    results.add(
+                                        PackedFileRow(
+                                            fileName = name,
+                                            mimeType = mime,
+                                            mediaKind = kind,
+                                            fileSize = size,
+                                            modifiedMs = attrs.lastModifiedTime().toMillis(),
+                                            relativePath = relLabel,
+                                            savedPath = absPath,
+                                            contentUri = "",
+                                            platformFolder = platformName,
+                                            creatorFolder = creatorName,
+                                            albumFolder = albumName,
+                                            isPrivate = false,
+                                        ),
+                                    )
+                                    return FileVisitResult.CONTINUE
+                                }
+
+                                override fun visitFileFailed(
+                                    file: Path?,
+                                    exc: java.io.IOException?,
+                                ): FileVisitResult = FileVisitResult.CONTINUE
+                            },
+                        )
                     }
                 }
             }
@@ -2984,16 +3082,83 @@ class MediaEngineBridge(private val context: Context) {
         }
     }
 
+    private fun resolvePublicTargetDir(
+        mimeType: String,
+        safePlatform: String,
+        safeCreator: String,
+        safeAlbum: String,
+    ): Pair<File, String> {
+        val isVideo = mimeType.startsWith("video/", ignoreCase = true)
+        val isImage = mimeType.startsWith("image/", ignoreCase = true)
+        val isAudio = mimeType.startsWith("audio/", ignoreCase = true)
+        val subFolder = if (safeAlbum.isNotEmpty()) {
+            "all_download/$safePlatform/$safeCreator/$safeAlbum"
+        } else {
+            "all_download/$safePlatform/$safeCreator"
+        }
+        @Suppress("DEPRECATION")
+        val rootType = when {
+            isVideo || isImage -> Environment.DIRECTORY_PICTURES
+            isAudio -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
+        val baseLabel = when {
+            isVideo || isImage -> "Pictures"
+            isAudio -> "Music"
+            else -> "Download"
+        }
+        @Suppress("DEPRECATION")
+        val publicBase = Environment.getExternalStoragePublicDirectory(rootType)
+        return File(publicBase, subFolder) to "$baseLabel/$subFolder"
+    }
+
+    private fun cleanupEmptyPublicDirs(deletedFile: File) {
+        runCatching {
+            @Suppress("DEPRECATION")
+            val publicRoots = listOf(
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "all_download"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "all_download"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "all_download"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "all_download"),
+                File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "all_download"),
+            ).mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+
+            var current = deletedFile.parentFile?.canonicalFile
+            while (current != null) {
+                val matchedRoot = publicRoots.firstOrNull { root ->
+                    current != root && current.path.startsWith(root.path)
+                } ?: break
+                val children = current.listFiles()?.filter { !it.name.startsWith(".") }
+                if (children.isNullOrEmpty()) {
+                    current.deleteRecursively()
+                    current = current.parentFile?.canonicalFile
+                    if (current == matchedRoot) break
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
     /**
-     * Unlocks private vault files into public MediaStore (`Pictures/all_download/<Platform>/<Creator>/<Album>/`)
-     * with fresh timestamps so they immediately appear in Android Gallery and WhatsApp.
+     * Ultra-fast zero-copy unlock from Private Vault to Public Gallery preserving
+     * exact `<Platform>/<Creator>[/<Album>]` directory structure.
+     * Uses atomic POSIX `renameTo()` on the same `/storage/emulated/0` volume
+     * (< 1 ms per file, zero bytes copied) with ONE batch MediaScanner broadcast,
+     * falling back automatically to MediaStore copy only when cross-volume or
+     * when All Files Access is not granted.
      */
-    fun unlockFiles(
+    fun unlockFilesDetailed(
         items: List<Map<String, Any?>>,
-        onDone: (Int) -> Unit,
+        onDone: (List<Map<String, Any?>>) -> Unit,
     ) {
         scope.launch {
-            var count = 0
+            val moved = ArrayList<Map<String, Any?>>(items.size)
+            val pathsToScan = ArrayList<String>(items.size)
+            val mimesToScan = ArrayList<String>(items.size)
+            val canDirectMove = hasAllFilesAccess()
+            val nowMs = System.currentTimeMillis()
+
             for (item in items) {
                 val isPrivate = item["isPrivate"] as? Boolean ?: true
                 if (!isPrivate) continue
@@ -3003,41 +3168,127 @@ class MediaEngineBridge(private val context: Context) {
                 if (!src.exists() || !src.isFile || src.length() == 0L) continue
 
                 val fileName = item["fileName"]?.toString()?.takeIf { it.isNotBlank() } ?: src.name
+                val cleanName = sanitizeFileName(fileName)
                 val mimeType = item["mimeType"]?.toString()?.takeIf { it.isNotBlank() }
-                    ?: detectMimeType(fileName)
-                val platformFolder = item["platformFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Pixiv"
+                    ?: detectMimeType(cleanName)
+                val platformFolder = item["platformFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Lainnya"
                 val creatorFolder = item["creatorFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Umum"
                 val albumFolder = item["albumFolder"]?.toString()?.takeIf { it.isNotBlank() }
 
-                val ok = runCatching {
-                    exportFileToPublicStorage(
+                val safePlatform = sanitizeFolderSegment(platformFolder, "Lainnya")
+                val safeCreator = sanitizeFolderSegment(creatorFolder, "Umum")
+                val safeAlbum = albumFolder?.let { sanitizeFolderSegment(it, "") }.orEmpty()
+
+                // Fast path: instant zero-copy rename on same internal storage volume
+                if (canDirectMove) {
+                    val fastResult = runCatching {
+                        val (destDir, folderLabel) = resolvePublicTargetDir(
+                            mimeType = mimeType,
+                            safePlatform = safePlatform,
+                            safeCreator = safeCreator,
+                            safeAlbum = safeAlbum,
+                        )
+                        if (!destDir.exists()) destDir.mkdirs()
+                        if (!destDir.exists() || !destDir.canWrite()) return@runCatching null
+
+                        val destFile = File(destDir, cleanName)
+                        if (destFile.exists() && destFile.isFile && destFile.length() > 0L) {
+                            runCatching { src.delete() }
+                            cleanupEmptyPrivateDirs(src)
+                        } else {
+                            if (!src.renameTo(destFile) || !destFile.exists()) {
+                                return@runCatching null
+                            }
+                            runCatching { destFile.setLastModified(nowMs) }
+                            cleanupEmptyPrivateDirs(src)
+                        }
+
+                        pathsToScan.add(destFile.absolutePath)
+                        mimesToScan.add(mimeType)
+                        mapOf<String, Any?>(
+                            "oldPath" to filePath,
+                            "oldContentUri" to (item["contentUri"]?.toString().orEmpty()),
+                            "savedPath" to destFile.absolutePath,
+                            "contentUri" to "",
+                            "relativePath" to folderLabel,
+                            "fileName" to destFile.name,
+                            "modifiedMs" to destFile.lastModified(),
+                            "isPrivate" to false,
+                        )
+                    }.getOrNull()
+
+                    if (fastResult != null) {
+                        moved.add(fastResult)
+                        continue
+                    }
+                }
+
+                // Fallback path: MediaStore export (e.g. legacy /data/user/0 vault or no MANAGE_EXTERNAL_STORAGE)
+                val fallbackResult = runCatching {
+                    val exported = exportFileToPublicStorage(
                         sourceFile = src,
-                        requestedName = fileName,
+                        requestedName = cleanName,
                         mimeType = mimeType,
-                        platformFolder = platformFolder,
-                        creatorFolder = creatorFolder,
-                        albumFolder = albumFolder,
+                        platformFolder = safePlatform,
+                        creatorFolder = safeCreator,
+                        albumFolder = safeAlbum.ifEmpty { null },
                     )
                     src.delete()
                     cleanupEmptyPrivateDirs(src)
-                    true
-                }.getOrDefault(false)
-                if (ok) count++
+                    mapOf<String, Any?>(
+                        "oldPath" to filePath,
+                        "oldContentUri" to (item["contentUri"]?.toString().orEmpty()),
+                        "savedPath" to (exported["savedPath"]?.toString().orEmpty()),
+                        "contentUri" to (exported["contentUri"]?.toString().orEmpty()),
+                        "relativePath" to (exported["folderLabel"]?.toString().orEmpty()),
+                        "fileName" to (exported["fileName"]?.toString() ?: cleanName),
+                        "modifiedMs" to System.currentTimeMillis(),
+                        "isPrivate" to false,
+                    )
+                }.getOrNull()
+                if (fallbackResult != null) {
+                    moved.add(fallbackResult)
+                }
             }
-            postToMain { onDone(count) }
+
+            if (pathsToScan.isNotEmpty()) {
+                runCatching {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        pathsToScan.toTypedArray(),
+                        mimesToScan.toTypedArray(),
+                        null,
+                    )
+                }
+            }
+            postToMain { onDone(moved) }
         }
     }
 
-    /**
-     * Locks public Gallery files back into the app-private vault and removes them from
-     * public MediaStore so they are hidden from Gallery & WhatsApp again.
-     */
-    fun lockFiles(
+    fun unlockFiles(
         items: List<Map<String, Any?>>,
         onDone: (Int) -> Unit,
     ) {
+        unlockFilesDetailed(items) { moved -> onDone(moved.size) }
+    }
+
+    /**
+     * Ultra-fast zero-copy lock from Public Gallery into Private Vault preserving
+     * exact `<Platform>/<Creator>[/<Album>]` directory structure.
+     * Uses atomic POSIX `renameTo()` (< 1 ms per file, zero bytes copied, zero
+     * double-copy temp files!) and safely cleans ONLY stale `_data` MediaStore
+     * entries matching the OLD public path in one background batch.
+     */
+    fun lockFilesDetailed(
+        items: List<Map<String, Any?>>,
+        onDone: (List<Map<String, Any?>>) -> Unit,
+    ) {
         scope.launch {
-            var count = 0
+            val moved = ArrayList<Map<String, Any?>>(items.size)
+            val stalePublicPaths = ArrayList<String>(items.size)
+            val canDirectMove = hasAllFilesAccess()
+            val vault = privateVaultRoot()
+
             for (item in items) {
                 val isPrivate = item["isPrivate"] as? Boolean ?: false
                 if (isPrivate) continue
@@ -3046,51 +3297,148 @@ class MediaEngineBridge(private val context: Context) {
                 val contentUri = item["contentUri"]?.toString().orEmpty()
                 val fileName = item["fileName"]?.toString()?.takeIf { it.isNotBlank() }
                     ?: File(filePath).name.ifBlank { "media_${System.currentTimeMillis()}.jpg" }
+                val cleanName = sanitizeFileName(fileName)
                 val mimeType = item["mimeType"]?.toString()?.takeIf { it.isNotBlank() }
-                    ?: detectMimeType(fileName)
-                val platformFolder = item["platformFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Pixiv"
+                    ?: detectMimeType(cleanName)
+                val platformFolder = item["platformFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Lainnya"
                 val creatorFolder = item["creatorFolder"]?.toString()?.takeIf { it.isNotBlank() } ?: "Umum"
                 val albumFolder = item["albumFolder"]?.toString()?.takeIf { it.isNotBlank() }
 
-                val ok = runCatching {
-                    val tempCopy = File(context.cacheDir, "lock_tmp_${System.nanoTime()}_${sanitizeFileName(fileName)}")
-                    try {
+                val safePlatform = sanitizeFolderSegment(platformFolder, "Lainnya")
+                val safeCreator = sanitizeFolderSegment(creatorFolder, "Umum")
+                val safeAlbum = albumFolder?.let { sanitizeFolderSegment(it, "") }.orEmpty()
+
+                val targetDir = if (safeAlbum.isNotEmpty()) {
+                    File(File(File(vault, safePlatform), safeCreator), safeAlbum)
+                } else {
+                    File(File(vault, safePlatform), safeCreator)
+                }
+                val folderLabel = if (safeAlbum.isNotEmpty()) {
+                    "Privat/$safePlatform/$safeCreator/$safeAlbum"
+                } else {
+                    "Privat/$safePlatform/$safeCreator"
+                }
+
+                // Fast path: instant zero-copy rename on same internal storage volume
+                if (canDirectMove && filePath.isNotBlank()) {
+                    val srcFile = File(filePath)
+                    if (srcFile.exists() && srcFile.isFile && srcFile.length() > 0L) {
+                        val fastResult = runCatching {
+                            if (!targetDir.exists()) targetDir.mkdirs()
+                            val destFile = File(targetDir, cleanName)
+                            if (destFile.exists() && destFile.isFile && destFile.length() > 0L) {
+                                runCatching { srcFile.delete() }
+                                cleanupEmptyPublicDirs(srcFile)
+                            } else {
+                                if (!srcFile.renameTo(destFile) || !destFile.exists()) {
+                                    return@runCatching null
+                                }
+                                cleanupEmptyPublicDirs(srcFile)
+                            }
+                            stalePublicPaths.add(srcFile.absolutePath)
+                            mapOf<String, Any?>(
+                                "oldPath" to filePath,
+                                "oldContentUri" to contentUri,
+                                "savedPath" to destFile.absolutePath,
+                                "contentUri" to "",
+                                "relativePath" to folderLabel,
+                                "fileName" to destFile.name,
+                                "modifiedMs" to destFile.lastModified(),
+                                "isPrivate" to true,
+                            )
+                        }.getOrNull()
+
+                        if (fastResult != null) {
+                            moved.add(fastResult)
+                            continue
+                        }
+                    }
+                }
+
+                // Single-pass fallback (1 copy directly into vault, NEVER 2 copies via cacheDir!)
+                val fallbackResult = runCatching {
+                    if (!targetDir.exists()) targetDir.mkdirs()
+                    val destFile = File(targetDir, cleanName)
+                    if (!(destFile.exists() && destFile.isFile && destFile.length() > 0L)) {
                         var copied = false
                         if (contentUri.startsWith("content://")) {
                             context.contentResolver.openInputStream(Uri.parse(contentUri))?.use { input ->
-                                FileOutputStream(tempCopy).use { out ->
+                                FileOutputStream(destFile).use { out ->
                                     input.copyTo(out, bufferSize = 64 * 1024)
                                 }
-                                copied = tempCopy.exists() && tempCopy.length() > 0L
+                                copied = destFile.exists() && destFile.length() > 0L
                             }
                         }
                         if (!copied && filePath.isNotBlank()) {
                             val srcFile = File(filePath)
                             if (srcFile.exists() && srcFile.length() > 0L) {
-                                srcFile.copyTo(tempCopy, overwrite = true)
-                                copied = tempCopy.exists() && tempCopy.length() > 0L
+                                FileInputStream(srcFile).use { input ->
+                                    FileOutputStream(destFile).use { out ->
+                                        input.copyTo(out, bufferSize = 64 * 1024)
+                                    }
+                                }
+                                copied = destFile.exists() && destFile.length() > 0L
                             }
                         }
-                        if (!copied) return@runCatching false
-
-                        exportFileToPrivateVault(
-                            sourceFile = tempCopy,
-                            requestedName = fileName,
-                            mimeType = mimeType,
-                            platformFolder = platformFolder,
-                            creatorFolder = creatorFolder,
-                            albumFolder = albumFolder,
-                        )
-                        deleteFile(filePath, contentUri)
-                        true
-                    } finally {
-                        runCatching { tempCopy.delete() }
+                        if (!copied) {
+                            runCatching { destFile.delete() }
+                            return@runCatching null
+                        }
                     }
-                }.getOrDefault(false)
-                if (ok) count++
+                    deleteFile(filePath, contentUri)
+                    if (filePath.isNotBlank()) cleanupEmptyPublicDirs(File(filePath))
+                    mapOf<String, Any?>(
+                        "oldPath" to filePath,
+                        "oldContentUri" to contentUri,
+                        "savedPath" to destFile.absolutePath,
+                        "contentUri" to "",
+                        "relativePath" to folderLabel,
+                        "fileName" to destFile.name,
+                        "modifiedMs" to destFile.lastModified(),
+                        "isPrivate" to true,
+                    )
+                }.getOrNull()
+                if (fallbackResult != null) {
+                    moved.add(fallbackResult)
+                }
             }
-            postToMain { onDone(count) }
+
+            // Return immediately to Flutter UI! Clean up any ghost MediaStore rows in background.
+            postToMain { onDone(moved) }
+
+            if (stalePublicPaths.isNotEmpty()) {
+                runCatching {
+                    val filesUri = MediaStore.Files.getContentUri("external")
+                    @Suppress("DEPRECATION")
+                    val dataCol = MediaStore.MediaColumns.DATA
+                    // Delete ONLY by exact OLD public _data path (never by _id/contentUri),
+                    // so Android 11+ FUSE rows that already moved to .all_download_vault are untouched!
+                    for (chunk in stalePublicPaths.chunked(180)) {
+                        val placeholders = chunk.joinToString(",") { "?" }
+                        runCatching {
+                            context.contentResolver.delete(
+                                filesUri,
+                                "$dataCol IN ($placeholders)",
+                                chunk.toTypedArray(),
+                            )
+                        }
+                    }
+                    MediaScannerConnection.scanFile(
+                        context,
+                        stalePublicPaths.toTypedArray(),
+                        null,
+                        null,
+                    )
+                }
+            }
         }
+    }
+
+    fun lockFiles(
+        items: List<Map<String, Any?>>,
+        onDone: (Int) -> Unit,
+    ) {
+        lockFilesDetailed(items) { moved -> onDone(moved.size) }
     }
 
     fun fileExists(filePath: String?, contentUri: String?): Boolean {

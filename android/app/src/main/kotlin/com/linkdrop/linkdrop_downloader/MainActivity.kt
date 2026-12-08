@@ -627,6 +627,7 @@ class MainActivity : FlutterActivity() {
                         val useAria2c = call.argument<Boolean>("useAria2c") ?: false
                         val platformFolder = call.argument<String>("platformFolder") ?: "Lainnya"
                         val creatorFolder = call.argument<String>("creatorFolder") ?: "Umum"
+                        val isPrivate = call.argument<Boolean>("isPrivate") ?: false
 
                         bridge.downloadWithYtDlp(
                             taskId = taskId,
@@ -638,6 +639,7 @@ class MainActivity : FlutterActivity() {
                             useAria2c = useAria2c,
                             platformFolder = platformFolder,
                             creatorFolder = creatorFolder,
+                            isPrivate = isPrivate,
                             onSuccess = { saved -> result.success(saved) },
                             onError = { code, message -> result.error(code, message, null) },
                         )
@@ -943,10 +945,24 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    "unlockFilesDetailed" -> {
+                        val rawItems = call.argument<List<Map<String, Any?>>>("items").orEmpty()
+                        bridge.unlockFilesDetailed(rawItems) { moved ->
+                            result.success(moved)
+                        }
+                    }
+
                     "lockFiles" -> {
                         val rawItems = call.argument<List<Map<String, Any?>>>("items").orEmpty()
                         bridge.lockFiles(rawItems) { count ->
                             result.success(count)
+                        }
+                    }
+
+                    "lockFilesDetailed" -> {
+                        val rawItems = call.argument<List<Map<String, Any?>>>("items").orEmpty()
+                        bridge.lockFilesDetailed(rawItems) { moved ->
+                            result.success(moved)
                         }
                     }
 

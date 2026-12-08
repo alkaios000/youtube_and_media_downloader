@@ -574,7 +574,9 @@ class DownloadManager extends ChangeNotifier {
     required List<String> tags,
   }) async {
     final cleanAlbum = albumFolder.trim();
-    if (cleanAlbum.isEmpty || tags.isEmpty) return;
+    final cleanIllustId = pixivIllustId?.trim();
+    final hasIllustId = cleanIllustId != null && cleanIllustId.isNotEmpty;
+    if (cleanAlbum.isEmpty) return;
     final seen = <String>{};
     final cleanedTags = <String>[];
     for (final t in tags) {
@@ -583,18 +585,48 @@ class DownloadManager extends ChangeNotifier {
         cleanedTags.add(s);
       }
     }
-    if (cleanedTags.isEmpty) return;
+    if (cleanedTags.isEmpty && !hasIllustId) return;
 
+    final lookupKey = AlbumMetadata.buildLookupKey(
+      platformFolder,
+      creatorFolder,
+      cleanAlbum,
+    );
+    final prev = _albumMetadata[lookupKey];
     final record = AlbumMetadata(
       platformFolder: platformFolder.trim(),
       creatorFolder: creatorFolder.trim(),
       albumFolder: cleanAlbum,
-      pixivIllustId: pixivIllustId,
-      tags: List<String>.unmodifiable(cleanedTags),
+      pixivIllustId: hasIllustId ? cleanIllustId : prev?.pixivIllustId,
+      tags: cleanedTags.isNotEmpty
+          ? List<String>.unmodifiable(cleanedTags)
+          : (prev?.tags ?? const <String>[]),
       updatedAt: DateTime.now(),
     );
     _albumMetadata[record.lookupKey] = record;
     _albumMetadataRevision++;
+
+    // Keep matching Curated Catalog works' tags in sync for lossless JSON migration!
+    final curatedKeys = _curatedKeysByAlbum[record.lookupKey];
+    if (curatedKeys != null &&
+        curatedKeys.isNotEmpty &&
+        record.tags.isNotEmpty) {
+      var syncedCurated = false;
+      for (final mk in curatedKeys.toList(growable: false)) {
+        final existingWork = _curatedCatalog[mk];
+        if (existingWork != null) {
+          _curatedCatalog[mk] = existingWork.copyWith(
+            tags: record.tags,
+            updatedAt: DateTime.now(),
+          );
+          syncedCurated = true;
+        }
+      }
+      if (syncedCurated) {
+        _curatedCatalogRevision++;
+        _scheduleCuratedFlush();
+      }
+    }
 
     if (_activeDownloadCount > 0 && _items.length >= 20) {
       _notifyThrottled();
@@ -841,12 +873,25 @@ class DownloadManager extends ChangeNotifier {
     );
   }
 
-  Future<bool> exportBackupToFile() async {
+  /// Prepares a 100% up-to-date Full Migration JSON by first flushing pending
+  /// writes and reconciling `curatedCatalog` against currently kept files on
+  /// this device (so pre-v2.5.0 files, privacy flags, tags, and deletions are
+  /// all reflected without loss).
+  Future<String> prepareFullMigrationBackupJson() async {
     await flushPendingStateWrites();
+    if (_managedFiles.isNotEmpty) {
+      try {
+        await syncCuratedCatalogWithDeviceFiles(refreshFirst: false);
+      } catch (_) {}
+    }
+    return buildBackupJson();
+  }
+
+  Future<bool> exportBackupToFile() async {
     final now = DateTime.now();
     final stamp =
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
-    final json = buildBackupJson();
+    final json = await prepareFullMigrationBackupJson();
     return _bridge.exportBackupFile(
       jsonContent: json,
       fileName: 'all_download_backup_$stamp.json',
@@ -2098,6 +2143,9 @@ class DownloadManager extends ChangeNotifier {
         extraMarkerKeys: extraMarkerKeys,
         acquireAlbumSlot: false,
         pixivIllustId: illustId,
+        perFilePrivate: onlyKeptFiles != null && onlyKeptFiles.isNotEmpty
+            ? [onlyKeptFiles.first.isPrivate]
+            : null,
       );
       return true;
     }
@@ -2161,6 +2209,7 @@ class DownloadManager extends ChangeNotifier {
     List<String> targetUrls = origUrls;
     List<int>? targetPageIndices;
     List<String>? targetExplicitNames;
+    List<bool?>? targetPerFilePrivate;
     final resolvedTotalPages = originalTotalPages ?? origUrls.length;
 
     // Curated Keep-Only selective restore: download ONLY the exact kept pages!
@@ -2168,22 +2217,26 @@ class DownloadManager extends ChangeNotifier {
       final pickedUrls = <String>[];
       final pickedIndices = <int>[];
       final pickedNames = <String>[];
+      final pickedPriv = <bool?>[];
       for (final kept in onlyKeptFiles) {
         final idx = kept.pageIndex;
         if (idx >= 0 && idx < origUrls.length) {
           pickedUrls.add(origUrls[idx]);
           pickedIndices.add(idx);
           pickedNames.add(kept.fileName);
+          pickedPriv.add(kept.isPrivate);
         } else if (origUrls.length == 1 && pickedUrls.isEmpty) {
           pickedUrls.add(origUrls.first);
           pickedIndices.add(0);
           pickedNames.add(kept.fileName);
+          pickedPriv.add(kept.isPrivate);
         }
       }
       if (pickedUrls.isNotEmpty) {
         targetUrls = pickedUrls;
         targetPageIndices = pickedIndices;
         targetExplicitNames = pickedNames;
+        targetPerFilePrivate = pickedPriv;
       }
     }
 
@@ -2229,6 +2282,7 @@ class DownloadManager extends ChangeNotifier {
       explicitFileNames: targetExplicitNames,
       originalTotalPages: resolvedTotalPages,
       pixivIllustId: illustId,
+      perFilePrivate: targetPerFilePrivate,
     );
   }
 
@@ -2577,9 +2631,13 @@ class DownloadManager extends ChangeNotifier {
     MediaFormatOption option, {
     List<String> extraMarkerKeys = const [],
     bool markAlbumKey = true,
+    bool? isPrivateOverride,
   }) async {
     await _ytDlpPool.run(() async {
       if (_isDisposed || _isTaskStopped(taskId)) return;
+
+      final savePrivate =
+          isPrivateOverride ?? info.platform.savesPrivateByDefault;
 
       _updateItem(
         taskId,
@@ -2616,6 +2674,7 @@ class DownloadManager extends ChangeNotifier {
           useAria2c: _settings.useAria2c,
           platformFolder: info.platform.folderName,
           creatorFolder: info.author,
+          isPrivate: savePrivate,
         );
 
         final completedSub = SubFileTask(
@@ -2671,25 +2730,30 @@ class DownloadManager extends ChangeNotifier {
             isAudioOnly: option.isAudio,
             totalPages: 1,
             keptFiles: [
-              CuratedKeptFile(pageIndex: 0, fileName: saved.fileName),
+              CuratedKeptFile(
+                pageIndex: 0,
+                fileName: saved.fileName,
+                isPrivate: saved.isPrivate,
+              ),
             ],
             tags: info.tags,
           );
         }
 
-        if (info.tags.isNotEmpty) {
+        final ytIllustId = info.markerKey.startsWith('pixiv:')
+            ? info.markerKey.substring(6)
+            : null;
+        if (info.tags.isNotEmpty ||
+            (ytIllustId != null && ytIllustId.isNotEmpty)) {
           final resolvedAlbum = saved.albumFolder.trim().isNotEmpty
               ? saved.albumFolder.trim()
               : _sanitizeFolderSegmentLikeNative(info.title, '');
-          final illustId = info.markerKey.startsWith('pixiv:')
-              ? info.markerKey.substring(6)
-              : null;
           if (resolvedAlbum.isNotEmpty) {
             await saveAlbumMetadata(
               platformFolder: saved.platformFolder,
               creatorFolder: saved.creatorFolder,
               albumFolder: resolvedAlbum,
-              pixivIllustId: illustId,
+              pixivIllustId: ytIllustId,
               tags: info.tags,
             );
           }
@@ -2757,6 +2821,8 @@ class DownloadManager extends ChangeNotifier {
     List<String>? explicitFileNames,
     int? originalTotalPages,
     String? pixivIllustId,
+    bool? isPrivateOverride,
+    List<bool?>? perFilePrivate,
   }) async {
     if (acquireAlbumSlot) {
       await _albumTaskPool.run(() async {
@@ -2771,6 +2837,8 @@ class DownloadManager extends ChangeNotifier {
           explicitFileNames: explicitFileNames,
           originalTotalPages: originalTotalPages,
           pixivIllustId: pixivIllustId,
+          isPrivateOverride: isPrivateOverride,
+          perFilePrivate: perFilePrivate,
         );
         await _applyRateLimitDelay(taskId);
       });
@@ -2825,6 +2893,10 @@ class DownloadManager extends ChangeNotifier {
       SavedFileResult? lastSaved;
       int skippedCount = 0;
 
+      final defaultSavePrivate =
+          isPrivateOverride ?? info.platform.savesPrivateByDefault;
+      final savedPrivacyFlags = List<bool>.filled(totalFiles, defaultSavePrivate);
+
       // Seed representative from previously completed sub-files if resuming
       for (final s in subTasks) {
         if (s.status == DownloadStatus.completed &&
@@ -2835,11 +2907,12 @@ class DownloadManager extends ChangeNotifier {
             fileName: s.fileName,
             fileSize: s.downloadedBytes,
             mimeType: s.mimeType ?? option.mimeType,
-            folderLabel: info.platform == MediaPlatform.pixiv
-                ? 'Privat/Pixiv/${info.author}'
+            folderLabel: defaultSavePrivate
+                ? 'Privat/${info.platform.folderName}/${info.author}'
                 : 'Pictures/all_download/${info.platform.folderName}/${info.author}',
             platformFolder: info.platform.folderName,
             creatorFolder: info.author,
+            isPrivate: defaultSavePrivate,
           );
         }
       }
@@ -2947,7 +3020,13 @@ class DownloadManager extends ChangeNotifier {
               return;
             }
 
-            final isPixivPrivate = info.platform == MediaPlatform.pixiv;
+            final isPixivAlbum = info.platform == MediaPlatform.pixiv;
+            final savePrivate = (perFilePrivate != null &&
+                    i < perFilePrivate.length &&
+                    perFilePrivate[i] != null)
+                ? perFilePrivate[i]!
+                : defaultSavePrivate;
+            savedPrivacyFlags[i] = savePrivate;
             final mime = _mimeForExtension(fileExt, option.kind);
 
             // Fast pre-download check: if exact file already exists, SKIP immediately!
@@ -2957,11 +3036,12 @@ class DownloadManager extends ChangeNotifier {
                 mimeType: mime,
                 platformFolder: info.platform.folderName,
                 creatorFolder: info.author,
-                albumFolder: isPixivPrivate ? info.title : null,
+                albumFolder: isPixivAlbum ? info.title : null,
                 checkPrivateVault: true,
               );
               if (existing != null) {
                 skippedCount++;
+                savedPrivacyFlags[i] = existing.isPrivate;
                 firstSaved ??= existing;
                 lastSaved = existing;
                 subTasks[i] = subTasks[i].copyWith(
@@ -3128,8 +3208,8 @@ class DownloadManager extends ChangeNotifier {
                         fileName: fileName,
                         platformFolder: info.platform.folderName,
                         creatorFolder: info.author,
-                        albumFolder: isPixivPrivate ? info.title : null,
-                        isPrivate: isPixivPrivate,
+                        albumFolder: isPixivAlbum ? info.title : null,
+                        isPrivate: savePrivate,
                       ),
                     )
                   : await _bridge.saveFileToDownloads(
@@ -3138,10 +3218,11 @@ class DownloadManager extends ChangeNotifier {
                       mimeType: mime,
                       platformFolder: info.platform.folderName,
                       creatorFolder: info.author,
-                      albumFolder: isPixivPrivate ? info.title : null,
-                      isPrivate: isPixivPrivate,
+                      albumFolder: isPixivAlbum ? info.title : null,
+                      isPrivate: savePrivate,
                     );
               if (saved.skipped) skippedCount++;
+              savedPrivacyFlags[i] = saved.isPrivate;
 
               firstSaved ??= saved;
               lastSaved = saved;
@@ -3326,6 +3407,7 @@ class DownloadManager extends ChangeNotifier {
                 pageIndex: pIdx,
                 fileName: sub.fileName,
                 directUrl: dUrl,
+                isPrivate: savedPrivacyFlags[i],
               ),
             );
           }
@@ -3350,19 +3432,22 @@ class DownloadManager extends ChangeNotifier {
           }
         }
 
-        if (info.tags.isNotEmpty) {
+        final metaIllustId = (pixivIllustId != null && pixivIllustId.isNotEmpty)
+            ? pixivIllustId
+            : (info.markerKey.startsWith('pixiv:')
+                ? info.markerKey.substring(6)
+                : null);
+        if (info.tags.isNotEmpty ||
+            (metaIllustId != null && metaIllustId.isNotEmpty)) {
           final resolvedAlbum = representative.albumFolder.trim().isNotEmpty
               ? representative.albumFolder.trim()
               : _sanitizeFolderSegmentLikeNative(info.title, '');
-          final illustId = info.markerKey.startsWith('pixiv:')
-              ? info.markerKey.substring(6)
-              : null;
           if (resolvedAlbum.isNotEmpty) {
             await saveAlbumMetadata(
               platformFolder: representative.platformFolder,
               creatorFolder: representative.creatorFolder,
               albumFolder: resolvedAlbum,
-              pixivIllustId: illustId,
+              pixivIllustId: metaIllustId,
               tags: info.tags,
             );
           }
@@ -3627,7 +3712,15 @@ class DownloadManager extends ChangeNotifier {
     }
     for (final f in incoming) {
       if (f.fileName.trim().isEmpty) continue;
-      byName[f.normalizedFileName] = f;
+      final prev = byName[f.normalizedFileName];
+      byName[f.normalizedFileName] = prev == null
+          ? f
+          : f.copyWith(
+              directUrl: (f.directUrl != null && f.directUrl!.isNotEmpty)
+                  ? f.directUrl
+                  : prev.directUrl,
+              isPrivate: f.isPrivate ?? prev.isPrivate,
+            );
     }
     final merged = byName.values.toList(growable: false)
       ..sort((a, b) {
@@ -4056,13 +4149,17 @@ class DownloadManager extends ChangeNotifier {
           final mk = existingMarkerKeys.first;
           final existingRec = _curatedCatalog[mk];
           if (existingRec != null) {
-            final existingNames =
-                existingRec.keptFiles.map((e) => e.normalizedFileName).toSet();
+            final existingByName = <String, CuratedKeptFile>{
+              for (final e in existingRec.keptFiles) e.normalizedFileName: e,
+            };
             final matchedHistory = historyByAlbumKey[albumKey];
-            final extras = <CuratedKeptFile>[];
+            final updates = <CuratedKeptFile>[];
             for (final f in files) {
-              if (!existingNames.contains(f.fileName.trim().toLowerCase())) {
-                extras.add(
+              final norm = f.fileName.trim().toLowerCase();
+              final prevKf = existingByName[norm];
+              if (prevKf == null) {
+                addedFiles++;
+                updates.add(
                   CuratedKeptFile(
                     pageIndex: _inferPageIndexFromFileName(
                       f.fileName,
@@ -4070,15 +4167,22 @@ class DownloadManager extends ChangeNotifier {
                       matchedHistory,
                     ),
                     fileName: f.fileName,
+                    isPrivate: f.isPrivate,
                   ),
                 );
+              } else if (prevKf.isPrivate != f.isPrivate) {
+                updates.add(prevKf.copyWith(isPrivate: f.isPrivate));
               }
             }
-            if (extras.isNotEmpty) {
-              addedFiles += extras.length;
+            final meta = _albumMetadata[albumKey];
+            final updatedTags = (meta != null && meta.tags.isNotEmpty)
+                ? meta.tags
+                : existingRec.tags;
+            if (updates.isNotEmpty || updatedTags.length != existingRec.tags.length) {
               _putCuratedRecord(
                 existingRec.copyWith(
-                  keptFiles: _mergeKeptFiles(existingRec.keptFiles, extras),
+                  keptFiles: _mergeKeptFiles(existingRec.keptFiles, updates),
+                  tags: updatedTags,
                   updatedAt: DateTime.now(),
                 ),
               );
@@ -4133,6 +4237,7 @@ class DownloadManager extends ChangeNotifier {
                   matchedHistory,
                 ),
                 fileName: f.fileName,
+                isPrivate: f.isPrivate,
               ),
             )
             .toList(growable: false);
@@ -4276,8 +4381,13 @@ class DownloadManager extends ChangeNotifier {
       );
 
       final isPixivWork = illustId != null && illustId.isNotEmpty;
+      final isMultiPageNonPixiv = !isPixivWork &&
+          work.sourceUrl.startsWith('http') &&
+          (hasAllDirectUrls ||
+              work.totalPages > 1 ||
+              kind == MediaKind.image);
       final resumePayload = <String, dynamic>{
-        'engine': (isPixivWork || hasAllDirectUrls)
+        'engine': (isPixivWork || isMultiPageNonPixiv)
             ? DownloadEngine.directHttp.name
             : DownloadEngine.ytDlp.name,
         if (isPixivWork) 'pixivIllustId': illustId,
@@ -4311,7 +4421,7 @@ class DownloadManager extends ChangeNotifier {
           title: work.albumFolder.isNotEmpty ? work.albumFolder : work.title,
           author: work.creatorFolder,
           formatLabel: missing.length > 1
-              ? 'Pulihkan ${missing.length} Foto Terpilih'
+              ? 'Pulihkan ${missing.length} Media Terpilih'
               : 'Pulihkan Kurasi',
           extension: firstExt,
           mediaKind: kind,
@@ -4327,7 +4437,7 @@ class DownloadManager extends ChangeNotifier {
 
       if (isPixivWork) {
         pixivQueue.add((taskId, work, missing));
-      } else if (hasAllDirectUrls) {
+      } else if (isMultiPageNonPixiv) {
         directQueue.add((taskId, work, missing));
       } else if (work.sourceUrl.startsWith('http')) {
         ytDlpQueue.add((taskId, work, missing));
@@ -4404,6 +4514,16 @@ class DownloadManager extends ChangeNotifier {
     await Future.wait(List.generate(workerCount, (_) => worker()));
   }
 
+  /// Platforms whose signed CDN image/video URLs expire quickly, so cross-device
+  /// restore re-extracts fresh URLs from `work.sourceUrl` and filters ONLY the
+  /// exact kept `pageIndices`!
+  bool _hasExpiringCdnUrls(MediaPlatform platform) {
+    return platform == MediaPlatform.instagram ||
+        platform == MediaPlatform.tiktok ||
+        platform == MediaPlatform.douyin ||
+        platform == MediaPlatform.facebook;
+  }
+
   Future<void> _processCuratedDirectRestorePool(
     List<(String, CuratedWorkRecord, List<CuratedKeptFile>)> queue,
   ) async {
@@ -4421,8 +4541,92 @@ class DownloadManager extends ChangeNotifier {
           if (_isTaskStopped(taskId)) return false;
 
           final platform = MediaPlatformMeta.fromKey(work.platformFolder);
-          final urls = missing.map((f) => f.directUrl!).toList(growable: false);
-          final ext = _detectExtFromUrlOrDefault(urls.first, 'jpg');
+          final hasAllDirect = missing.every(
+            (f) => f.directUrl != null && f.directUrl!.startsWith('http'),
+          );
+
+          List<String>? resolvedUrls;
+          Map<String, String> resolvedHeaders = const {};
+          MediaFormatOption? ytDlpFallbackOpt;
+
+          // Re-extract fresh URLs from sourceUrl when CDN URLs expire (IG/TikTok/Douyin/FB)
+          // or when directUrl wasn't saved, while strictly selecting ONLY the kept pageIndices!
+          if ((!hasAllDirect || _hasExpiringCdnUrls(platform)) &&
+              work.sourceUrl.startsWith('http')) {
+            try {
+              _updateItem(
+                taskId,
+                (item) => item.copyWith(
+                  status: DownloadStatus.downloading,
+                  statusText: 'Mengambil tautan media terbaru...',
+                ),
+              );
+              final cookiesPath =
+                  await _storage.getCookiesFilePath(_settings.customCookies);
+              final freshInfo = await _extractor.analyzeLink(
+                rawInput: work.sourceUrl,
+                cookiesPath: cookiesPath,
+              );
+              if (_isTaskStopped(taskId)) return false;
+
+              final freshGallery = <String>[];
+              for (final opt in freshInfo.options) {
+                if (opt.isMultiImage && opt.galleryUrls.isNotEmpty) {
+                  freshGallery.addAll(opt.galleryUrls);
+                  resolvedHeaders = opt.headers;
+                  break;
+                }
+              }
+              if (freshGallery.isEmpty && freshInfo.selectableItems.isNotEmpty) {
+                for (final s in freshInfo.selectableItems) {
+                  if (s.directUrl != null && s.directUrl!.startsWith('http')) {
+                    freshGallery.add(s.directUrl!);
+                    if (resolvedHeaders.isEmpty && s.headers.isNotEmpty) {
+                      resolvedHeaders = s.headers;
+                    }
+                  }
+                }
+              }
+              if (freshGallery.isEmpty) {
+                for (final opt in freshInfo.options) {
+                  if (opt.engine == DownloadEngine.directHttp &&
+                      opt.directUrl != null &&
+                      opt.directUrl!.startsWith('http')) {
+                    freshGallery.add(opt.directUrl!);
+                    resolvedHeaders = opt.headers;
+                    break;
+                  }
+                }
+              }
+
+              if (freshGallery.isNotEmpty) {
+                final picked = <String>[];
+                for (final kf in missing) {
+                  if (kf.pageIndex >= 0 && kf.pageIndex < freshGallery.length) {
+                    picked.add(freshGallery[kf.pageIndex]);
+                  } else if (freshGallery.length == 1) {
+                    picked.add(freshGallery.first);
+                  } else if (kf.directUrl != null &&
+                      kf.directUrl!.startsWith('http')) {
+                    picked.add(kf.directUrl!);
+                  }
+                }
+                if (picked.length == missing.length) {
+                  resolvedUrls = picked;
+                }
+              } else if (freshInfo.options.isNotEmpty) {
+                ytDlpFallbackOpt = pickDefaultOption(freshInfo);
+              }
+            } catch (_) {
+              // Fall through to saved directUrls or yt-dlp fallback below
+            }
+          }
+
+          if (resolvedUrls == null && hasAllDirect) {
+            resolvedUrls =
+                missing.map((f) => f.directUrl!).toList(growable: false);
+          }
+
           final info = MediaInfo(
             originalUrl: work.sourceUrl,
             platform: platform,
@@ -4432,28 +4636,72 @@ class DownloadManager extends ChangeNotifier {
             options: const [],
             tags: work.tags,
           );
-          final opt = MediaFormatOption(
-            id: 'cur_direct_$taskId',
-            label: 'Pulihkan ${missing.length} Foto',
-            subtitle: 'Curated Restore',
-            extension: ext,
-            kind: MediaKind.image,
-            engine: DownloadEngine.directHttp,
-            directUrl: urls.first,
-            galleryUrls: urls,
-          );
-          await _runDirectHttpDownload(
-            taskId,
-            info,
-            opt,
-            extraMarkerKeys: [work.markerKey],
-            acquireAlbumSlot: false,
-            pageIndices:
-                missing.map((f) => f.pageIndex).toList(growable: false),
-            explicitFileNames:
-                missing.map((f) => f.fileName).toList(growable: false),
-            originalTotalPages: work.totalPages,
-          );
+
+          if (resolvedUrls != null && resolvedUrls.isNotEmpty) {
+            final ext = _detectExtFromUrlOrDefault(
+              missing.first.fileName,
+              _detectExtFromUrlOrDefault(resolvedUrls.first, 'jpg'),
+            );
+            final kind = work.isAudioOnly
+                ? MediaKind.audio
+                : (ext == 'mp4' || ext == 'webm'
+                    ? MediaKind.video
+                    : MediaKind.image);
+            final opt = MediaFormatOption(
+              id: 'cur_direct_$taskId',
+              label: 'Pulihkan ${missing.length} Media',
+              subtitle: 'Curated Restore',
+              extension: ext,
+              kind: kind,
+              engine: DownloadEngine.directHttp,
+              directUrl: resolvedUrls.first,
+              galleryUrls: resolvedUrls,
+              headers: resolvedHeaders,
+            );
+            await _runDirectHttpDownload(
+              taskId,
+              info,
+              opt,
+              extraMarkerKeys: [work.markerKey],
+              acquireAlbumSlot: false,
+              pageIndices:
+                  missing.map((f) => f.pageIndex).toList(growable: false),
+              explicitFileNames:
+                  missing.map((f) => f.fileName).toList(growable: false),
+              originalTotalPages: work.totalPages,
+              perFilePrivate:
+                  missing.map((f) => f.isPrivate).toList(growable: false),
+            );
+          } else if (work.sourceUrl.startsWith('http')) {
+            final opt = ytDlpFallbackOpt ??
+                MediaFormatOption(
+                  id: 'cur_ytdlp_fb_$taskId',
+                  label: work.isAudioOnly ? 'Audio MP3' : 'Video HD MP4',
+                  subtitle: 'yt-dlp',
+                  extension: work.isAudioOnly ? 'mp3' : 'mp4',
+                  kind: work.isAudioOnly ? MediaKind.audio : MediaKind.video,
+                  engine: DownloadEngine.ytDlp,
+                  ytDlpFormatSelector: work.isAudioOnly
+                      ? null
+                      : 'bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+                );
+            await _runYtDlpDownload(
+              taskId,
+              info,
+              opt,
+              extraMarkerKeys: [work.markerKey],
+              isPrivateOverride: missing.first.isPrivate,
+            );
+          } else {
+            _updateItem(
+              taskId,
+              (item) => item.copyWith(
+                status: DownloadStatus.failed,
+                statusText: 'Gagal memulihkan tautan',
+                errorMessage: 'URL sumber tidak tersedia untuk pemulihan.',
+              ),
+            );
+          }
           await _applyRateLimitDelay(taskId);
           return false;
         });
@@ -4467,7 +4715,7 @@ class DownloadManager extends ChangeNotifier {
   Future<void> _processCuratedYtDlpRestoreQueue(
     List<(String, CuratedWorkRecord, List<CuratedKeptFile>)> queue,
   ) async {
-    for (final (taskId, work, _) in queue) {
+    for (final (taskId, work, missing) in queue) {
       if (_isDisposed) return;
       if (_isTaskStopped(taskId)) continue;
       final platform = MediaPlatformMeta.fromKey(work.platformFolder);
@@ -4496,6 +4744,7 @@ class DownloadManager extends ChangeNotifier {
         info,
         opt,
         extraMarkerKeys: [work.markerKey],
+        isPrivateOverride: missing.isNotEmpty ? missing.first.isPrivate : null,
       );
     }
   }
@@ -4829,20 +5078,107 @@ class DownloadManager extends ChangeNotifier {
     await refreshTrashItems();
   }
 
+  /// Patches `_managedFiles` and `_curatedCatalog` in-memory right after a fast
+  /// zero-copy Private <-> Public move (O(N_moved) ~1 ms instead of rescanning
+  /// 20,000+ files on disk!).
+  void _applyMovedPrivacyUpdates(List<MovedPrivacyFile> moved) {
+    if (moved.isEmpty) return;
+    final byOldPath = <String, MovedPrivacyFile>{};
+    final byOldUri = <String, MovedPrivacyFile>{};
+    for (final m in moved) {
+      if (m.oldPath.isNotEmpty) byOldPath[m.oldPath] = m;
+      if (m.oldContentUri.isNotEmpty) byOldUri[m.oldContentUri] = m;
+    }
+
+    var filesChanged = false;
+    var curatedChanged = false;
+    final updated = List<ManagedFile>.generate(_managedFiles.length, (i) {
+      final f = _managedFiles[i];
+      final m = (f.savedPath.isNotEmpty ? byOldPath[f.savedPath] : null) ??
+          (f.contentUri.isNotEmpty ? byOldUri[f.contentUri] : null);
+      if (m == null) return f;
+      filesChanged = true;
+
+      // Also keep matching Curated Catalog record's isPrivate flag in sync!
+      final candidateKeys = _curatedKeysByAlbum[f.albumLookupKey];
+      if (candidateKeys != null && candidateKeys.isNotEmpty) {
+        final targetName = f.fileName.trim().toLowerCase();
+        for (final mk in candidateKeys.toList(growable: false)) {
+          final rec = _curatedCatalog[mk];
+          if (rec == null) continue;
+          var recChanged = false;
+          final nextKept = rec.keptFiles.map((kf) {
+            if (kf.normalizedFileName == targetName &&
+                kf.isPrivate != m.isPrivate) {
+              recChanged = true;
+              return kf.copyWith(isPrivate: m.isPrivate);
+            }
+            return kf;
+          }).toList(growable: false);
+          if (recChanged) {
+            _curatedCatalog[mk] = rec.copyWith(
+              keptFiles: List<CuratedKeptFile>.unmodifiable(nextKept),
+              updatedAt: DateTime.now(),
+            );
+            curatedChanged = true;
+          }
+        }
+      }
+
+      final replacement = ManagedFile(
+        fileName: m.fileName.isNotEmpty ? m.fileName : f.fileName,
+        mimeType: f.mimeType,
+        mediaKind: f.mediaKind,
+        fileSize: f.fileSize,
+        modifiedAt: m.modifiedMs > 0
+            ? DateTime.fromMillisecondsSinceEpoch(m.modifiedMs)
+            : f.modifiedAt,
+        relativePath: m.relativePath.isNotEmpty ? m.relativePath : f.relativePath,
+        savedPath: m.savedPath.isNotEmpty ? m.savedPath : f.savedPath,
+        contentUri: m.contentUri,
+        platformFolder: f.platformFolder,
+        creatorFolder: f.creatorFolder,
+        albumFolder: f.albumFolder,
+        isPrivate: m.isPrivate,
+      );
+      replacement.warmKeys();
+      return replacement;
+    }, growable: false);
+
+    if (filesChanged) {
+      _managedFiles = List<ManagedFile>.unmodifiable(updated);
+      _lastManagedFilesRefresh = DateTime.now();
+      unawaited(_storage.saveManagedFilesCache(_managedFiles));
+    }
+    if (curatedChanged) {
+      _curatedCatalogRevision++;
+      _scheduleCuratedFlush();
+    }
+    if (filesChanged || curatedChanged) {
+      _notifyImmediate();
+    }
+  }
+
   Future<int> unlockManagedFiles(List<ManagedFile> files) async {
     final targets = files.where((f) => f.isPrivate).toList(growable: false);
     if (targets.isEmpty) return 0;
-    final count = await _bridge.unlockFiles(targets);
-    await refreshManagedFiles();
-    return count;
+    final moved = await _bridge.unlockFilesDetailed(targets);
+    if (moved.isNotEmpty) {
+      _applyMovedPrivacyUpdates(moved);
+      return moved.length;
+    }
+    return 0;
   }
 
   Future<int> lockManagedFiles(List<ManagedFile> files) async {
     final targets = files.where((f) => !f.isPrivate).toList(growable: false);
     if (targets.isEmpty) return 0;
-    final count = await _bridge.lockFiles(targets);
-    await refreshManagedFiles();
-    return count;
+    final moved = await _bridge.lockFilesDetailed(targets);
+    if (moved.isNotEmpty) {
+      _applyMovedPrivacyUpdates(moved);
+      return moved.length;
+    }
+    return 0;
   }
 
   Future<void> removeHistoryItem(

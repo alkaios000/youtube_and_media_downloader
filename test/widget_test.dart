@@ -2111,16 +2111,186 @@ void main() {
 
     manager.dispose();
   });
+
+  testWidgets(
+      'Downloader input card sits in bottom thumb-zone, Settings has zero icons, and unlock/lock patches in-memory without rescanning',
+      (WidgetTester tester) async {
+    final mockBridge = _CuratedMockBridge();
+    final privateXFile = ManagedFile(
+      fileName: 'Post_1.jpg',
+      mimeType: 'image/jpeg',
+      mediaKind: MediaKind.image,
+      fileSize: 4096,
+      modifiedAt: DateTime(2026, 12, 8, 10, 0),
+      relativePath: 'Privat/X/CreatorX',
+      savedPath: '/storage/emulated/0/Documents/.all_download_vault/media/X/CreatorX/Post_1.jpg',
+      contentUri: '',
+      platformFolder: 'X',
+      creatorFolder: 'CreatorX',
+      albumFolder: '',
+      isPrivate: true,
+    );
+    mockBridge.diskFiles.add(privateXFile);
+
+    final manager = DownloadManager(
+      bridge: mockBridge,
+      storage: _MemoryStorageService(),
+    );
+    await manager.refreshManagedFiles(force: true);
+    final scansBeforeMove = mockBridge.listPackedCallCount;
+
+    await manager.upsertCuratedWork(
+      CuratedWorkRecord(
+        markerKey: 'x:555',
+        sourceUrl: 'https://x.com/CreatorX/status/555',
+        platformFolder: 'X',
+        creatorFolder: 'CreatorX',
+        albumFolder: 'Post',
+        title: 'Post',
+        totalPages: 1,
+        keptFiles: const [
+          CuratedKeptFile(
+            pageIndex: 0,
+            fileName: 'Post_1.jpg',
+            isPrivate: true,
+          ),
+        ],
+        updatedAt: DateTime(2026, 12, 8),
+      ),
+    );
+
+    // 1) Instant in-memory unlock (Private -> Public) without full disk rescan & preserving flat albumFolder == ''
+    final unlockedCount = await manager.unlockManagedFiles([privateXFile]);
+    expect(unlockedCount, 1);
+    expect(mockBridge.listPackedCallCount, scansBeforeMove);
+    expect(manager.managedFiles.single.isPrivate, isFalse);
+    expect(manager.managedFiles.single.albumFolder, '');
+    expect(manager.managedFiles.single.ratingKey, privateXFile.ratingKey);
+    expect(
+      manager.curatedCatalogMap['x:555']!.keptFiles.single.isPrivate,
+      isFalse,
+    );
+
+    // 2) Instant in-memory lock (Public -> Private) without full disk rescan
+    final lockedCount =
+        await manager.lockManagedFiles([manager.managedFiles.single]);
+    expect(lockedCount, 1);
+    expect(mockBridge.listPackedCallCount, scansBeforeMove);
+    expect(manager.managedFiles.single.isPrivate, isTrue);
+    expect(manager.managedFiles.single.albumFolder, '');
+    expect(
+      manager.curatedCatalogMap['x:555']!.keptFiles.single.isPrivate,
+      isTrue,
+    );
+
+    // 3) DownloaderScreen input card is anchored in the LOWER half (bottom thumb-zone)
+    await tester.binding.setSurfaceSize(const Size(400, 820));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme(),
+        home: HomeShell(manager: manager),
+      ),
+    );
+    await tester.pump();
+    final inputCardRect = tester.getRect(
+      find.byKey(const ValueKey<String>('downloader_input_card')),
+    );
+    expect(inputCardRect.top, greaterThan(400));
+
+    // 4) SettingsScreen main menu & submenus render ZERO icons
+    await tester.pumpWidget(
+      MaterialApp(
+        key: const ValueKey<String>('zero_icon_settings_app'),
+        theme: AppTheme.darkTheme(),
+        home: Scaffold(body: SettingsScreen(manager: manager)),
+      ),
+    );
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byType(SettingsScreen),
+        matching: find.byType(Icon),
+      ),
+      findsNothing,
+    );
+
+    // Open Backup, Migrasi & Data submenu -> zero icons in its list body
+    await tester.tap(find.text('Backup, Migrasi & Data'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ekspor & Impor Full Migrasi (.json)'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Icon),
+      ),
+      findsNothing,
+    );
+
+    manager.dispose();
+  });
 }
 
 class _CuratedMockBridge extends NativeBridge {
   final List<ManagedFile> diskFiles = [];
   final Map<String, ManagedFile> trashedById = {};
   int _seq = 0;
+  int listPackedCallCount = 0;
 
   @override
-  Future<String?> listManagedFilesPacked() async =>
-      encodePackedManagedFiles(diskFiles);
+  Future<String?> listManagedFilesPacked() async {
+    listPackedCallCount++;
+    return encodePackedManagedFiles(diskFiles);
+  }
+
+  @override
+  Future<List<MovedPrivacyFile>> unlockFilesDetailed(
+    List<ManagedFile> files,
+  ) async {
+    final out = <MovedPrivacyFile>[];
+    for (final f in files.where((e) => e.isPrivate)) {
+      final newPath =
+          '/storage/emulated/0/Pictures/all_download/${f.platformFolder}/${f.creatorFolder}/${f.fileName}';
+      out.add(
+        MovedPrivacyFile(
+          oldPath: f.savedPath,
+          oldContentUri: f.contentUri,
+          savedPath: newPath,
+          contentUri: '',
+          relativePath:
+              'Pictures/all_download/${f.platformFolder}/${f.creatorFolder}',
+          fileName: f.fileName,
+          modifiedMs: DateTime.now().millisecondsSinceEpoch,
+          isPrivate: false,
+        ),
+      );
+    }
+    return out;
+  }
+
+  @override
+  Future<List<MovedPrivacyFile>> lockFilesDetailed(
+    List<ManagedFile> files,
+  ) async {
+    final out = <MovedPrivacyFile>[];
+    for (final f in files.where((e) => !e.isPrivate)) {
+      final newPath =
+          '/storage/emulated/0/Documents/.all_download_vault/media/${f.platformFolder}/${f.creatorFolder}/${f.fileName}';
+      out.add(
+        MovedPrivacyFile(
+          oldPath: f.savedPath,
+          oldContentUri: f.contentUri,
+          savedPath: newPath,
+          contentUri: '',
+          relativePath: 'Privat/${f.platformFolder}/${f.creatorFolder}',
+          fileName: f.fileName,
+          modifiedMs: DateTime.now().millisecondsSinceEpoch,
+          isPrivate: true,
+        ),
+      );
+    }
+    return out;
+  }
 
   @override
   Future<List<ManagedFile>> listManagedFiles() async =>

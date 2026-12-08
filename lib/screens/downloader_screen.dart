@@ -102,284 +102,172 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final isCenteredIdle = preview == null;
-        final bottomInset =
-            isCenteredIdle ? 0.0 : MediaQuery.viewInsetsOf(context).bottom;
+        final isBottomIdle = preview == null;
+        // HomeShell uses resizeToAvoidBottomInset: false so NavigationBar stays
+        // steady; lift the bottom-anchored input card smoothly above the keyboard.
+        final rawKeyboard = MediaQuery.viewInsetsOf(context).bottom;
+        final kbLift = (rawKeyboard - 72.0).clamp(0.0, double.infinity);
 
-        return SingleChildScrollView(
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          padding: EdgeInsets.fromLTRB(18, 12, 18, 24 + bottomInset),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              minHeight: (constraints.maxHeight - 36).clamp(0, double.infinity),
+        final topBanners = <Widget>[
+          if (manager.permissionChecked && !manager.permissionStatus.granted) ...[
+            _PermissionBanner(
+              permanentlyDenied: manager.permissionStatus.permanentlyDenied,
+              onGrant: () async {
+                if (manager.permissionStatus.permanentlyDenied) {
+                  await manager.openAppSettings();
+                } else {
+                  final updated = await manager.requestStoragePermissions();
+                  if (!updated.granted && updated.permanentlyDenied) {
+                    _showSnack(
+                      'Buka Pengaturan HP untuk mengaktifkan izin media.',
+                    );
+                  }
+                }
+              },
             ),
+            const SizedBox(height: 12),
+          ] else if (manager.permissionChecked &&
+              !manager.permissionStatus.allFilesGranted) ...[
+            _AllFilesVaultBanner(
+              onEnable: () async {
+                await manager.requestAllFilesAccess();
+              },
+            ),
+            const SizedBox(height: 12),
+          ],
+        ];
+
+        final inputCard = Card(
+          key: const ValueKey<String>('downloader_input_card'),
+          child: Padding(
+            padding: const EdgeInsets.all(16),
             child: Column(
-              mainAxisAlignment: isCenteredIdle
-                  ? MainAxisAlignment.center
-                  : MainAxisAlignment.start,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (manager.permissionChecked &&
-                    !manager.permissionStatus.granted) ...[
-                  _PermissionBanner(
-                    permanentlyDenied:
-                        manager.permissionStatus.permanentlyDenied,
-                    onGrant: () async {
-                      if (manager.permissionStatus.permanentlyDenied) {
-                        await manager.openAppSettings();
-                      } else {
-                        final updated =
-                            await manager.requestStoragePermissions();
-                        if (!updated.granted && updated.permanentlyDenied) {
-                          _showSnack(
-                            'Buka Pengaturan HP untuk mengaktifkan izin media.',
-                          );
-                        }
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                ] else if (manager.permissionChecked &&
-                    !manager.permissionStatus.allFilesGranted) ...[
-                  _AllFilesVaultBanner(
-                    onEnable: () async {
-                      await manager.requestAllFilesAccess();
-                    },
-                  ),
-                  const SizedBox(height: 12),
-                ],
+                // Live platform & link-type detection banner when link pasted!
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  child: _detection != null
+                      ? Padding(
+                          key: ValueKey(_detection!.summaryLabel),
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: _DetectedPlatformStrip(
+                            detection: _detection!,
+                          ),
+                        )
+                      : const SizedBox.shrink(),
+                ),
 
-                if (widget.clipboardUrl != null && preview == null) ...[
-                  ClipboardLinkBanner(
-                    detectedUrl: widget.clipboardUrl!,
-                    platform: UrlParser.detectPlatform(widget.clipboardUrl!),
-                    onUse: widget.onUseClipboard,
-                    onDismiss: widget.onDismissClipboard,
-                  ),
-                  const SizedBox(height: 12),
-                ],
-
-                // Centered Thumb-Friendly Link Input Card
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                // Input with Paste button ONLY inside the field (and Clear when filled)
+                TextField(
+                  controller: widget.urlController,
+                  scrollPadding: EdgeInsets.zero,
+                  minLines: 1,
+                  maxLines: 3,
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.go,
+                  onSubmitted: (_) => _analyze(),
+                  decoration: InputDecoration(
+                    hintText: 'Paste link',
+                    prefixIcon: Icon(
+                      _detection?.platform.icon ?? Icons.link_rounded,
+                      color: _detection?.platform.brandColor,
+                    ),
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        // Live platform & link-type detection banner when link pasted!
-                        AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 200),
-                          child: _detection != null
-                              ? Padding(
-                                  key: ValueKey(_detection!.summaryLabel),
-                                  padding: const EdgeInsets.only(bottom: 12),
-                                  child: _DetectedPlatformStrip(
-                                    detection: _detection!,
-                                  ),
-                                )
-                              : const SizedBox.shrink(),
-                        ),
-
-                        // Input with Paste button ONLY inside the field (and Clear when filled)
-                        TextField(
-                          controller: widget.urlController,
-                          scrollPadding: EdgeInsets.zero,
-                          minLines: 1,
-                          maxLines: 3,
-                          keyboardType: TextInputType.url,
-                          textInputAction: TextInputAction.go,
-                          onSubmitted: (_) => _analyze(),
-                          decoration: InputDecoration(
-                            hintText: 'Paste link',
-                            prefixIcon: Icon(
-                              _detection?.platform.icon ?? Icons.link_rounded,
-                              color: _detection?.platform.brandColor,
-                            ),
-                            suffixIcon: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (hasText)
-                                  IconButton(
-                                    onPressed: () {
-                                      widget.urlController.clear();
-                                      manager.clearPreview();
-                                      setState(() {});
-                                    },
-                                    icon: const Icon(Icons.close_rounded, size: 20),
-                                    tooltip: 'Hapus',
-                                  ),
-                                IconButton(
-                                  onPressed: busy ? null : _pasteFromClipboard,
-                                  icon: const Icon(
-                                    Icons.content_paste_rounded,
-                                    size: 20,
-                                  ),
-                                  tooltip: 'Tempel',
-                                ),
-                              ],
-                            ),
+                        if (hasText)
+                          IconButton(
+                            onPressed: () {
+                              widget.urlController.clear();
+                              manager.clearPreview();
+                              setState(() {});
+                            },
+                            icon: const Icon(Icons.close_rounded, size: 20),
+                            tooltip: 'Hapus',
                           ),
-                        ),
-                        const SizedBox(height: 12),
-
-                        // Single clean primary CTA (no Paste button below, no Quick Download)
-                        SizedBox(
-                          height: 48,
-                          child: FilledButton.icon(
-                            onPressed: busy ? null : _analyze,
-                            style: FilledButton.styleFrom(
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(14),
-                              ),
-                            ),
-                            icon: busy
-                                ? const SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2.2,
-                                      color: Colors.white,
-                                    ),
-                                  )
-                                : Icon(
-                                    _detection?.isBulk == true
-                                        ? Icons.collections_rounded
-                                        : Icons.download_rounded,
-                                    size: 20,
-                                  ),
-                            label: Text(
-                              busy
-                                  ? 'Memeriksa tautan...'
-                                  : (_detection?.isBulk == true
-                                      ? 'Muat Media Profil (Massal)'
-                                      : 'Proses Link'),
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
+                        IconButton(
+                          onPressed: busy ? null : _pasteFromClipboard,
+                          icon: const Icon(
+                            Icons.content_paste_rounded,
+                            size: 20,
                           ),
+                          tooltip: 'Tempel',
                         ),
                       ],
                     ),
                   ),
                 ),
+                const SizedBox(height: 12),
 
-                // Compact live download pill linking to Riwayat tab (keeps Unduh clean of history!)
-                if (activeCount > 0 && preview == null) ...[
-                  const SizedBox(height: 12),
-                  InkWell(
-                    onTap: widget.onOpenHistoryTab,
-                    borderRadius: BorderRadius.circular(14),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 11,
-                      ),
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                // Single clean primary CTA right under thumb
+                SizedBox(
+                  height: 48,
+                  child: FilledButton.icon(
+                    onPressed: busy ? null : _analyze,
+                    style: FilledButton.styleFrom(
+                      shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: theme.colorScheme.primary.withValues(alpha: 0.35),
-                        ),
                       ),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 16,
-                            height: 16,
+                    ),
+                    icon: busy
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
                             child: CircularProgressIndicator(
                               strokeWidth: 2.2,
-                              color: theme.colorScheme.primary,
+                              color: Colors.white,
                             ),
+                          )
+                        : Icon(
+                            _detection?.isBulk == true
+                                ? Icons.collections_rounded
+                                : Icons.download_rounded,
+                            size: 20,
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              'Sedang mengunduh $activeCount media...',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: theme.colorScheme.primary,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            'Lihat Riwayat',
-                            style: theme.textTheme.labelMedium?.copyWith(
-                              color: theme.colorScheme.primary,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          Icon(
-                            Icons.chevron_right_rounded,
-                            size: 18,
-                            color: theme.colorScheme.primary,
-                          ),
-                        ],
+                    label: Text(
+                      busy
+                          ? 'Memeriksa tautan...'
+                          : (_detection?.isBulk == true
+                              ? 'Muat Media Profil (Massal)'
+                              : 'Proses Link'),
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
-                ],
+                ),
+              ],
+            ),
+          ),
+        );
 
-                if (activeCount == 0 && pausedCount > 0 && preview == null) ...[
-                  const SizedBox(height: 12),
-                  InkWell(
-                    onTap: widget.onOpenHistoryTab,
-                    borderRadius: BorderRadius.circular(14),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: const Color(0xFFF59E0B).withValues(alpha: 0.4),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.pause_circle_filled_rounded,
-                            size: 18,
-                            color: Color(0xFFF59E0B),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              '$pausedCount unduhan terjeda',
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                color: const Color(0xFFF59E0B),
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                          FilledButton.tonalIcon(
-                            onPressed: manager.resumeAllPaused,
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
-                            ),
-                            icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                            label: const Text('Lanjut'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+        return SingleChildScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: EdgeInsets.fromLTRB(16, 12, 16, 14 + kbLift),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight:
+                  (constraints.maxHeight - 26 - kbLift).clamp(0, double.infinity),
+            ),
+            child: Column(
+              mainAxisAlignment: isBottomIdle
+                  ? MainAxisAlignment.end
+                  : MainAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ...topBanners,
 
                 if (manager.engineError != null) ...[
-                  const SizedBox(height: 12),
                   _ErrorBanner(
                     title: 'Engine belum siap',
                     message: manager.engineError!,
                   ),
+                  const SizedBox(height: 12),
                 ],
 
                 if (manager.analyzeError != null) ...[
-                  const SizedBox(height: 12),
                   _ErrorBanner(
                     title: 'Gagal Memproses Tautan',
                     message: manager.analyzeError!,
@@ -395,11 +283,11 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                           }
                         : null,
                   ),
+                  const SizedBox(height: 12),
                 ],
 
                 // Media Preview / Multi-Photo Picker / Profile Bulk Picker
                 if (preview != null) ...[
-                  const SizedBox(height: 14),
                   MediaPreviewCard(
                     info: preview,
                     initialOption: preview.options.isNotEmpty
@@ -485,10 +373,127 @@ class _DownloaderScreenState extends State<DownloaderScreen> {
                       }
                     },
                   ),
+                  const SizedBox(height: 14),
                 ],
 
-                // Gentle lower thumb balance when centered idle
-                if (isCenteredIdle) const SizedBox(height: 48),
+                // Compact live download pill linking to Riwayat tab (right above thumb zone)
+                if (activeCount > 0 && preview == null) ...[
+                  InkWell(
+                    onTap: widget.onOpenHistoryTab,
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 11,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primary.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: theme.colorScheme.primary.withValues(alpha: 0.35),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: theme.colorScheme.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              'Sedang mengunduh $activeCount media...',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.primary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            'Lihat Riwayat',
+                            style: theme.textTheme.labelMedium?.copyWith(
+                              color: theme.colorScheme.primary,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 18,
+                            color: theme.colorScheme.primary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                if (activeCount == 0 && pausedCount > 0 && preview == null) ...[
+                  InkWell(
+                    onTap: widget.onOpenHistoryTab,
+                    borderRadius: BorderRadius.circular(14),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF59E0B).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: const Color(0xFFF59E0B).withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.pause_circle_filled_rounded,
+                            size: 18,
+                            color: Color(0xFFF59E0B),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              '$pausedCount unduhan terjeda',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: const Color(0xFFF59E0B),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          FilledButton.tonalIcon(
+                            onPressed: manager.resumeAllPaused,
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                            ),
+                            icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                            label: const Text('Lanjut'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                // Clipboard banner sits right above the bottom input card for effortless thumb reach!
+                if (widget.clipboardUrl != null && preview == null) ...[
+                  ClipboardLinkBanner(
+                    detectedUrl: widget.clipboardUrl!,
+                    platform: UrlParser.detectPlatform(widget.clipboardUrl!),
+                    onUse: widget.onUseClipboard,
+                    onDismiss: widget.onDismissClipboard,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+
+                // Bottom Thumb-Zone Link Input Card
+                inputCard,
               ],
             ),
           ),
@@ -683,7 +688,7 @@ class _AllFilesVaultBanner extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  'Aktifkan Akses Semua File agar Brankas Privat Pixiv & pengaturan tetap aman walau uninstall / install ulang.',
+                  'Aktifkan Akses Semua File agar Brankas Privat & pengaturan tetap aman walau uninstall / install ulang.',
                   style: theme.textTheme.bodySmall?.copyWith(height: 1.3),
                 ),
               ],

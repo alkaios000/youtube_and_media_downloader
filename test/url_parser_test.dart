@@ -588,5 +588,105 @@ void main() {
         }
       }
     });
+
+    test('non-YouTube platforms default to Private and Full Migration JSON preserves privacy, tags, ratings & markers without loss', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+
+      // 1) Privacy defaults: ONLY YouTube is Public; all other platforms are Private
+      expect(MediaPlatform.youtube.savesPrivateByDefault, isFalse);
+      expect(MediaPlatform.x.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.instagram.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.tiktok.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.douyin.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.pixiv.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.facebook.savesPrivateByDefault, isTrue);
+      expect(MediaPlatform.other.savesPrivateByDefault, isTrue);
+
+      // 2) Full Migration JSON lossless round-trip (per-file isPrivate, tags, ratings, pixivIllustId without tags, excluded markers)
+      final storage = StorageService();
+      final m = DownloadManager(storage: storage);
+      await m.markManyDownloaded(['x:111', 'pixiv:222', 'ig:333_skipped']);
+      await m.saveAlbumMetadata(
+        platformFolder: 'Pixiv',
+        creatorFolder: 'NoTagArtist',
+        albumFolder: 'IllustNoTags',
+        pixivIllustId: '222',
+        tags: const [],
+      );
+      await m.saveAlbumMetadata(
+        platformFolder: 'X',
+        creatorFolder: 'TwitterArtist',
+        albumFolder: 'ThreadArt',
+        tags: const ['Illustration', 'Portrait'],
+      );
+      await m.upsertCuratedWork(
+        CuratedWorkRecord(
+          markerKey: 'x:111',
+          sourceUrl: 'https://x.com/TwitterArtist/status/111',
+          platformFolder: 'X',
+          creatorFolder: 'TwitterArtist',
+          albumFolder: 'ThreadArt',
+          title: 'ThreadArt',
+          totalPages: 4,
+          keptFiles: const [
+            CuratedKeptFile(
+              pageIndex: 1,
+              fileName: 'ThreadArt_2.jpg',
+              directUrl: 'https://pbs.twimg.com/media/abc.jpg',
+              isPrivate: true,
+            ),
+            CuratedKeptFile(
+              pageIndex: 3,
+              fileName: 'ThreadArt_4.jpg',
+              directUrl: 'https://pbs.twimg.com/media/def.jpg',
+              isPrivate: false,
+            ),
+          ],
+          tags: const ['Illustration', 'Portrait'],
+          updatedAt: DateTime(2026, 12, 8),
+        ),
+      );
+      final keptFile = ManagedFile(
+        fileName: 'ThreadArt_2.jpg',
+        mimeType: 'image/jpeg',
+        mediaKind: MediaKind.image,
+        fileSize: 4096,
+        modifiedAt: DateTime(2026, 12, 8),
+        relativePath: 'Privat/X/TwitterArtist',
+        savedPath: '/vault/X/TwitterArtist/ThreadArt_2.jpg',
+        contentUri: '',
+        platformFolder: 'X',
+        creatorFolder: 'TwitterArtist',
+        albumFolder: 'ThreadArt',
+        isPrivate: true,
+      );
+      await m.setPhotoRating(keptFile, ContentRating.ecchi);
+
+      final rawJson = await m.prepareFullMigrationBackupJson();
+      final parsed = storage.parseBackupJson(rawJson);
+
+      expect(parsed.downloadedMarkers.contains('ig:333_skipped'), isTrue);
+      expect(parsed.curatedCatalog.containsKey('ig:333_skipped'), isFalse);
+      expect(
+        parsed.albumMetadata[
+            AlbumMetadata.buildLookupKey('Pixiv', 'NoTagArtist', 'IllustNoTags')]
+            ?.pixivIllustId,
+        '222',
+      );
+      expect(
+        parsed.albumMetadata[
+            AlbumMetadata.buildLookupKey('X', 'TwitterArtist', 'ThreadArt')]
+            ?.tags,
+        ['Illustration', 'Portrait'],
+      );
+      expect(parsed.photoRatings[keptFile.ratingKey], ContentRating.ecchi);
+      final restoredX = parsed.curatedCatalog['x:111']!;
+      expect(restoredX.keptFiles.length, 2);
+      expect(restoredX.keptFiles[0].isPrivate, isTrue);
+      expect(restoredX.keptFiles[1].isPrivate, isFalse);
+
+      m.dispose();
+    });
   });
 }

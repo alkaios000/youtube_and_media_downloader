@@ -61,6 +61,10 @@ extension MediaPlatformMeta on MediaPlatform {
 
   String get folderName => label;
 
+  /// Every platform EXCEPT YouTube saves into the hidden Private Vault by
+  /// default (hidden from Android Gallery & WhatsApp until unlocked).
+  bool get savesPrivateByDefault => this != MediaPlatform.youtube;
+
   Color get brandColor {
     switch (this) {
       case MediaPlatform.youtube:

@@ -82,6 +82,41 @@ class SavedFileResult {
   }
 }
 
+class MovedPrivacyFile {
+  final String oldPath;
+  final String oldContentUri;
+  final String savedPath;
+  final String contentUri;
+  final String relativePath;
+  final String fileName;
+  final int modifiedMs;
+  final bool isPrivate;
+
+  const MovedPrivacyFile({
+    required this.oldPath,
+    required this.oldContentUri,
+    required this.savedPath,
+    required this.contentUri,
+    required this.relativePath,
+    required this.fileName,
+    required this.modifiedMs,
+    required this.isPrivate,
+  });
+
+  factory MovedPrivacyFile.fromMap(Map<dynamic, dynamic> map) {
+    return MovedPrivacyFile(
+      oldPath: map['oldPath']?.toString() ?? '',
+      oldContentUri: map['oldContentUri']?.toString() ?? '',
+      savedPath: map['savedPath']?.toString() ?? '',
+      contentUri: map['contentUri']?.toString() ?? '',
+      relativePath: map['relativePath']?.toString() ?? '',
+      fileName: map['fileName']?.toString() ?? '',
+      modifiedMs: (map['modifiedMs'] as num?)?.toInt() ?? 0,
+      isPrivate: map['isPrivate'] as bool? ?? false,
+    );
+  }
+}
+
 class NativeProgressEvent {
   final String taskId;
   final double progress;
@@ -463,6 +498,7 @@ class NativeBridge {
     required bool useAria2c,
     required String platformFolder,
     required String creatorFolder,
+    bool isPrivate = false,
   }) async {
     final result = await _channel.invokeMethod<Map<dynamic, dynamic>>(
       'downloadWithYtDlp',
@@ -476,6 +512,7 @@ class NativeBridge {
         'useAria2c': useAria2c,
         'platformFolder': platformFolder,
         'creatorFolder': creatorFolder,
+        'isPrivate': isPrivate,
       },
     );
     if (result == null) {
@@ -839,9 +876,11 @@ class NativeBridge {
     } catch (_) {}
   }
 
-  Future<int> unlockFiles(List<ManagedFile> files) async {
+  Future<List<MovedPrivacyFile>> unlockFilesDetailed(
+    List<ManagedFile> files,
+  ) async {
     final targets = files.where((f) => f.isPrivate).toList(growable: false);
-    if (targets.isEmpty) return 0;
+    if (targets.isEmpty) return const [];
     final payload = targets
         .map((f) => <String, dynamic>{
               'filePath': f.savedPath,
@@ -850,19 +889,32 @@ class NativeBridge {
               'mimeType': f.mimeType,
               'platformFolder': f.platformFolder,
               'creatorFolder': f.creatorFolder,
-              'albumFolder': f.effectiveAlbumName,
+              // Pass exact on-disk albumFolder so directory structure NEVER changes!
+              'albumFolder': f.albumFolder,
               'isPrivate': true,
             })
         .toList(growable: false);
-    final count = await _channel.invokeMethod<int>('unlockFiles', {
-      'items': payload,
-    });
-    return count ?? 0;
+    final raw = await _channel.invokeMethod<List<dynamic>>(
+      'unlockFilesDetailed',
+      {'items': payload},
+    );
+    if (raw == null || raw.isEmpty) return const [];
+    return raw
+        .whereType<Map>()
+        .map((m) => MovedPrivacyFile.fromMap(m))
+        .toList(growable: false);
   }
 
-  Future<int> lockFiles(List<ManagedFile> files) async {
+  Future<int> unlockFiles(List<ManagedFile> files) async {
+    final moved = await unlockFilesDetailed(files);
+    return moved.length;
+  }
+
+  Future<List<MovedPrivacyFile>> lockFilesDetailed(
+    List<ManagedFile> files,
+  ) async {
     final targets = files.where((f) => !f.isPrivate).toList(growable: false);
-    if (targets.isEmpty) return 0;
+    if (targets.isEmpty) return const [];
     final payload = targets
         .map((f) => <String, dynamic>{
               'filePath': f.savedPath,
@@ -871,14 +923,25 @@ class NativeBridge {
               'mimeType': f.mimeType,
               'platformFolder': f.platformFolder,
               'creatorFolder': f.creatorFolder,
-              'albumFolder': f.effectiveAlbumName,
+              // Pass exact on-disk albumFolder so directory structure NEVER changes!
+              'albumFolder': f.albumFolder,
               'isPrivate': false,
             })
         .toList(growable: false);
-    final count = await _channel.invokeMethod<int>('lockFiles', {
-      'items': payload,
-    });
-    return count ?? 0;
+    final raw = await _channel.invokeMethod<List<dynamic>>(
+      'lockFilesDetailed',
+      {'items': payload},
+    );
+    if (raw == null || raw.isEmpty) return const [];
+    return raw
+        .whereType<Map>()
+        .map((m) => MovedPrivacyFile.fromMap(m))
+        .toList(growable: false);
+  }
+
+  Future<int> lockFiles(List<ManagedFile> files) async {
+    final moved = await lockFilesDetailed(files);
+    return moved.length;
   }
 
   Future<bool> fileExists({

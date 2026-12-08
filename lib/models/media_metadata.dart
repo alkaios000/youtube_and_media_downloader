@@ -267,18 +267,38 @@ class CuratedKeptFile {
   /// Optional direct media URL for non-Pixiv multi-photo posts (X/IG/TikTok).
   final String? directUrl;
 
+  /// Whether this specific kept file was stored in Private Vault (`true`) or
+  /// Public Gallery (`false`). Null means use the platform's default privacy.
+  final bool? isPrivate;
+
   const CuratedKeptFile({
     required this.pageIndex,
     required this.fileName,
     this.directUrl,
+    this.isPrivate,
   });
 
   String get normalizedFileName => fileName.trim().toLowerCase();
+
+  CuratedKeptFile copyWith({
+    int? pageIndex,
+    String? fileName,
+    String? directUrl,
+    bool? isPrivate,
+  }) {
+    return CuratedKeptFile(
+      pageIndex: pageIndex ?? this.pageIndex,
+      fileName: fileName ?? this.fileName,
+      directUrl: directUrl ?? this.directUrl,
+      isPrivate: isPrivate ?? this.isPrivate,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'i': pageIndex,
         'n': fileName,
         if (directUrl != null && directUrl!.isNotEmpty) 'u': directUrl,
+        if (isPrivate != null) 'pr': isPrivate,
       };
 
   factory CuratedKeptFile.fromJson(Map<String, dynamic> json) {
@@ -287,10 +307,12 @@ class CuratedKeptFile {
         0;
     final name = (json['n'] ?? json['fileName'])?.toString().trim() ?? '';
     final url = (json['u'] ?? json['directUrl'])?.toString().trim();
+    final rawPriv = json['pr'] ?? json['isPrivate'];
     return CuratedKeptFile(
       pageIndex: idx < 0 ? 0 : idx,
       fileName: name,
       directUrl: (url != null && url.isNotEmpty) ? url : null,
+      isPrivate: rawPriv is bool ? rawPriv : null,
     );
   }
 }
