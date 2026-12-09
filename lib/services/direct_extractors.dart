@@ -2043,9 +2043,11 @@ class DirectExtractors {
   //            resolver, GraphQL & Embed (NEVER photo for Reel!)
   // ===========================================================================
 
-  /// Extracts ALL media from an Instagram profile (single photos, multi-slide
-  /// carousels, AND Reels/videos) using Instagram's web APIs with the user's
-  /// logged-in WebView cookies (or anonymous web_profile_info fallback).
+  /// Extracts ALL media from an Instagram profile:
+  /// 1) ALL Sorotan / Highlights (read-only GET `highlights_tray` + `reels_media`
+  ///    — NEVER calls `/seen/` so your account is never sent to viewer lists!)
+  /// 2) ALL Feed Posts & Multi-Slide Carousels (`feed/user` + `web_profile_info`)
+  /// 3) ALL Reels including Reels hidden from the main grid (`clips/user`)
   Future<MediaInfo?> extractInstagramProfile(
     String originalUrl,
     String username, {
@@ -2077,18 +2079,20 @@ class DirectExtractors {
       if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
     };
 
-    final items = <SelectableMediaItem>[];
+    final highlightItems = <SelectableMediaItem>[];
+    final feedAndReelItems = <SelectableMediaItem>[];
     final seenCodes = <String>{};
+    String resolvedUserId = '';
 
-    void appendParsed(List<SelectableMediaItem> parsed) {
+    void appendFeedItemList(List<SelectableMediaItem> parsed) {
       for (final it in parsed) {
         if (seenCodes.add(it.id)) {
-          items.add(it);
+          feedAndReelItems.add(it);
         }
       }
     }
 
-    // Attempt 1: Paginated v1 username feed API (returns ALL photos, carousels & reels!)
+    // 1. Paginated v1 username feed API (ALL photos, carousels & feed Reels!)
     try {
       String? maxId;
       for (int page = 0; page < 18; page++) {
@@ -2110,8 +2114,20 @@ class DirectExtractors {
         final rawItems = body['items'] as List?;
         if (rawItems == null || rawItems.isEmpty) break;
 
-        final before = items.length;
-        appendParsed(
+        if (resolvedUserId.isEmpty) {
+          for (final r in rawItems) {
+            if (r is Map && r['user'] is Map) {
+              final pk = (r['user']['pk'] ?? r['user']['id'])?.toString().trim() ?? '';
+              if (pk.isNotEmpty) {
+                resolvedUserId = pk;
+                break;
+              }
+            }
+          }
+        }
+
+        final before = feedAndReelItems.length;
+        appendFeedItemList(
           parseInstagramFeedV1Items(
             rawItems,
             fallbackAuthor: cleanUser,
@@ -2125,7 +2141,7 @@ class DirectExtractors {
             nextMaxId == null ||
             nextMaxId.isEmpty ||
             nextMaxId == maxId ||
-            items.length == before) {
+            feedAndReelItems.length == before) {
           break;
         }
         maxId = nextMaxId;
@@ -2133,9 +2149,9 @@ class DirectExtractors {
       }
     } catch (_) {}
 
-    // Attempt 2: web_profile_info (gets user_id + initial timeline photos/carousels/reels,
-    // then paginates numeric user_id feed when logged in!)
-    if (items.isEmpty) {
+    // 2. Always resolve numeric userId via web_profile_info if still missing
+    //    (needed for Reels tab `clips/user` AND Sorotan/Highlights `highlights_tray`!)
+    if (resolvedUserId.isEmpty || feedAndReelItems.isEmpty) {
       try {
         final infoRes = await _dio.get<dynamic>(
           'https://www.instagram.com/api/v1/users/web_profile_info/',
@@ -2152,11 +2168,13 @@ class DirectExtractors {
           if (body is Map) {
             final user = body['data']?['user'] as Map?;
             if (user != null) {
-              final userId = user['id']?.toString().trim() ?? '';
+              final uid = user['id']?.toString().trim() ?? '';
+              if (uid.isNotEmpty) resolvedUserId = uid;
+
               final edges =
                   user['edge_owner_to_timeline_media']?['edges'] as List?;
               if (edges != null && edges.isNotEmpty) {
-                appendParsed(
+                appendFeedItemList(
                   parseInstagramTimelineEdges(
                     edges,
                     fallbackAuthor: cleanUser,
@@ -2164,13 +2182,17 @@ class DirectExtractors {
                   ),
                 );
               }
-              if (userId.isNotEmpty && cookieHeader.isNotEmpty) {
+
+              // Fallback numeric feed if username feed returned nothing while logged in
+              if (feedAndReelItems.length <= 12 &&
+                  resolvedUserId.isNotEmpty &&
+                  cookieHeader.isNotEmpty) {
                 String? maxId;
                 for (int page = 0; page < 18; page++) {
                   final qp = <String, dynamic>{'count': 33};
                   if (maxId != null && maxId.isNotEmpty) qp['max_id'] = maxId;
                   final feedRes = await _dio.get<dynamic>(
-                    'https://www.instagram.com/api/v1/feed/user/$userId/',
+                    'https://www.instagram.com/api/v1/feed/user/$resolvedUserId/',
                     queryParameters: qp,
                     options: Options(
                       headers: apiHeaders,
@@ -2184,8 +2206,8 @@ class DirectExtractors {
                   if (fBody is! Map) break;
                   final rawItems = fBody['items'] as List?;
                   if (rawItems == null || rawItems.isEmpty) break;
-                  final before = items.length;
-                  appendParsed(
+                  final before = feedAndReelItems.length;
+                  appendFeedItemList(
                     parseInstagramFeedV1Items(
                       rawItems,
                       fallbackAuthor: cleanUser,
@@ -2198,7 +2220,7 @@ class DirectExtractors {
                       nextId == null ||
                       nextId.isEmpty ||
                       nextId == maxId ||
-                      items.length == before) {
+                      feedAndReelItems.length == before) {
                     break;
                   }
                   maxId = nextId;
@@ -2211,25 +2233,273 @@ class DirectExtractors {
       } catch (_) {}
     }
 
-    if (items.isEmpty) return null;
+    // 3. Dedicated Reels Tab API (`api/v1/clips/user/`): captures ALL Reels
+    //    including Reels NOT shared to the main profile grid!
+    if (resolvedUserId.isNotEmpty && cookieHeader.isNotEmpty) {
+      try {
+        String? clipsMaxId;
+        for (int page = 0; page < 15; page++) {
+          final formData = <String, dynamic>{
+            'target_user_id': resolvedUserId,
+            'page_size': '30',
+            'include_feed_video': 'true',
+            if (clipsMaxId != null && clipsMaxId.isNotEmpty)
+              'max_id': clipsMaxId,
+          };
+          final clipsRes = await _dio.post<dynamic>(
+            'https://www.instagram.com/api/v1/clips/user/',
+            data: formData,
+            options: Options(
+              contentType: Headers.formUrlEncodedContentType,
+              headers: apiHeaders,
+              validateStatus: (s) => s != null && s < 500,
+            ),
+          );
+          if (clipsRes.statusCode != 200) break;
+          final cBody = clipsRes.data is String
+              ? jsonDecode(clipsRes.data as String)
+              : clipsRes.data;
+          if (cBody is! Map) break;
+          final rawClips = cBody['items'] as List?;
+          if (rawClips == null || rawClips.isEmpty) break;
+
+          final unwrapped = rawClips
+              .whereType<Map>()
+              .map((entry) => entry['media'] is Map ? entry['media'] : entry)
+              .toList(growable: false);
+          final before = feedAndReelItems.length;
+          appendFeedItemList(
+            parseInstagramFeedV1Items(
+              unwrapped,
+              fallbackAuthor: cleanUser,
+              headers: mediaHeaders,
+              forceReel: true,
+            ),
+          );
+
+          final paging = cBody['paging_info'] as Map?;
+          final more = paging?['more_available'] == true;
+          final nextMax = paging?['max_id']?.toString().trim();
+          if (!more ||
+              nextMax == null ||
+              nextMax.isEmpty ||
+              nextMax == clipsMaxId ||
+              feedAndReelItems.length == before) {
+            break;
+          }
+          clipsMaxId = nextMax;
+          await Future<void>.delayed(const Duration(milliseconds: 180));
+        }
+      } catch (_) {}
+    }
+
+    // 4. ALL Sorotan / Highlights (STRICTLY read-only GET requests — NEVER calls
+    //    `/api/v2/media/seen/` so viewer status is never sent to Instagram!)
+    if (resolvedUserId.isNotEmpty && cookieHeader.isNotEmpty) {
+      try {
+        final trayRes = await _dio.get<dynamic>(
+          'https://www.instagram.com/api/v1/highlights/$resolvedUserId/highlights_tray/',
+          options: Options(
+            headers: apiHeaders,
+            validateStatus: (s) => s != null && s < 500,
+          ),
+        );
+        if (trayRes.statusCode == 200) {
+          final tBody = trayRes.data is String
+              ? jsonDecode(trayRes.data as String)
+              : trayRes.data;
+          final trayList = tBody is Map ? tBody['tray'] as List? : null;
+          if (trayList != null && trayList.isNotEmpty) {
+            final trayMeta = <String, ({String title, String? cover})>{};
+            final orderedIds = <String>[];
+            for (final tr in trayList) {
+              if (tr is! Map) continue;
+              final rawId = tr['id']?.toString().trim() ?? '';
+              if (rawId.isEmpty) continue;
+              final hlId = rawId.startsWith('highlight:')
+                  ? rawId
+                  : 'highlight:$rawId';
+              final title = tr['title']?.toString().trim() ?? 'Sorotan';
+              final cover = tr['cover_media']?['cropped_image_version']?['url']
+                      ?.toString() ??
+                  tr['cover_media']?['full_image_version']?['url']?.toString();
+              if (!trayMeta.containsKey(hlId)) {
+                trayMeta[hlId] = (
+                  title: title.isNotEmpty ? title : 'Sorotan',
+                  cover: (cover != null && cover.startsWith('http'))
+                      ? cover
+                      : null,
+                );
+                orderedIds.add(hlId);
+              }
+            }
+
+            // Fetch Highlight slides in safe batches of 8 trays
+            for (int start = 0; start < orderedIds.length; start += 8) {
+              final batch = orderedIds.sublist(
+                start,
+                start + 8 > orderedIds.length ? orderedIds.length : start + 8,
+              );
+              final query = batch
+                  .map((id) => 'reel_ids=${Uri.encodeQueryComponent(id)}')
+                  .join('&');
+              final mediaRes = await _dio.get<dynamic>(
+                'https://www.instagram.com/api/v1/feed/reels_media/?$query',
+                options: Options(
+                  headers: apiHeaders,
+                  validateStatus: (s) => s != null && s < 500,
+                ),
+              );
+              if (mediaRes.statusCode != 200) continue;
+              final mBody = mediaRes.data is String
+                  ? jsonDecode(mediaRes.data as String)
+                  : mediaRes.data;
+              if (mBody is Map) {
+                highlightItems.addAll(
+                  parseInstagramHighlightsPayload(
+                    mBody,
+                    trayMeta: trayMeta,
+                    fallbackAuthor: cleanUser,
+                    headers: mediaHeaders,
+                  ),
+                );
+              }
+              if (start + 8 < orderedIds.length) {
+                await Future<void>.delayed(const Duration(milliseconds: 180));
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final allItems = <SelectableMediaItem>[
+      ...highlightItems,
+      ...feedAndReelItems,
+    ];
+    if (allItems.isEmpty) return null;
+
+    final reelsCount = feedAndReelItems
+        .where((e) => e.badgeLabel.toLowerCase().startsWith('reel'))
+        .length;
+    final postsCount = feedAndReelItems.length - reelsCount;
+    final summaryParts = <String>[
+      if (highlightItems.isNotEmpty) '${highlightItems.length} Sorotan',
+      if (postsCount > 0) '$postsCount Post',
+      if (reelsCount > 0) '$reelsCount Reel',
+    ];
+    final summarySuffix = summaryParts.isNotEmpty
+        ? ' (${summaryParts.join(', ')})'
+        : ' (${allItems.length} media)';
 
     final profileUrl = 'https://www.instagram.com/$cleanUser/';
     return MediaInfo(
       originalUrl: profileUrl,
       platform: MediaPlatform.instagram,
-      title: 'Profil Instagram @$cleanUser (${items.length} media)',
+      title: 'Profil Instagram @$cleanUser$summarySuffix',
       author: cleanUser,
-      thumbnailUrl: items
+      thumbnailUrl: allItems
           .map((e) => e.thumbnailUrl)
           .whereType<String>()
           .firstOrNull,
       thumbnailHeaders: mediaHeaders,
       extractorLabel: 'Instagram Profil Lengkap',
       options: const [],
-      selectableItems: items,
+      selectableItems: allItems,
       isBulkProfile: true,
       creatorProfileUrl: profileUrl,
     );
+  }
+
+  /// Parses Instagram `api/v1/feed/reels_media/?reel_ids=highlight:...` payload
+  /// (handling both `reels` Map and `reels_media` List shapes) into 1 selectable
+  /// Highlight album item per Sorotan containing ALL its photos & videos.
+  static List<SelectableMediaItem> parseInstagramHighlightsPayload(
+    Map<dynamic, dynamic> body, {
+    Map<String, ({String title, String? cover})> trayMeta = const {},
+    required String fallbackAuthor,
+    Map<String, String> headers = const {},
+  }) {
+    final trays = <Map<dynamic, dynamic>>[];
+    if (body['reels_media'] is List) {
+      for (final r in body['reels_media'] as List) {
+        if (r is Map) trays.add(r);
+      }
+    } else if (body['reels'] is Map) {
+      for (final v in (body['reels'] as Map).values) {
+        if (v is Map) trays.add(v);
+      }
+    }
+
+    final out = <SelectableMediaItem>[];
+    final seenIds = <String>{};
+
+    for (final tray in trays) {
+      final rawId = tray['id']?.toString().trim() ?? '';
+      if (rawId.isEmpty) continue;
+      final numericId = rawId.replaceFirst(RegExp(r'^highlight:'), '');
+      if (numericId.isEmpty || !seenIds.add(numericId)) continue;
+
+      final hlKey = rawId.startsWith('highlight:') ? rawId : 'highlight:$numericId';
+      final meta = trayMeta[hlKey];
+      final rawTitle = (tray['title']?.toString().trim().isNotEmpty == true)
+          ? tray['title'].toString().trim()
+          : (meta?.title ?? 'Sorotan');
+      final author =
+          (tray['user']?['username']?.toString().trim().isNotEmpty == true)
+              ? tray['user']['username'].toString().trim()
+              : fallbackAuthor;
+
+      final coverFromTray =
+          tray['cover_media']?['cropped_image_version']?['url']?.toString() ??
+              tray['cover_media']?['full_image_version']?['url']?.toString();
+      String? thumb = (coverFromTray != null && coverFromTray.startsWith('http'))
+          ? coverFromTray
+          : meta?.cover;
+
+      final rawSlides = tray['items'] as List?;
+      if (rawSlides == null || rawSlides.isEmpty) continue;
+
+      final mediaUrls = <String>[];
+      int photoCount = 0;
+      int videoCount = 0;
+
+      for (final slide in rawSlides) {
+        if (slide is! Map) continue;
+        final sVid = _bestIgVideoUrl(slide['video_versions']);
+        final sImg = _bestIgImageUrl(slide['image_versions2']);
+        thumb ??= sImg;
+        if (sVid != null) {
+          mediaUrls.add(sVid);
+          videoCount++;
+        } else if (sImg != null) {
+          mediaUrls.add(sImg);
+          photoCount++;
+        }
+      }
+
+      if (mediaUrls.isEmpty) continue;
+      final isPureVideo = videoCount > 0 && photoCount == 0;
+      out.add(
+        SelectableMediaItem(
+          id: 'ig_hl_$numericId',
+          title: 'Sorotan: $rawTitle',
+          thumbnailUrl: thumb ?? mediaUrls.first,
+          directUrl: mediaUrls.first,
+          galleryUrls: mediaUrls,
+          sourcePostUrl:
+              'https://www.instagram.com/stories/highlights/$numericId/',
+          extension: isPureVideo ? 'mp4' : 'jpg',
+          kind: isPureVideo ? MediaKind.video : MediaKind.image,
+          engine: DownloadEngine.directHttp,
+          headers: headers,
+          badgeLabel: 'Sorotan (${mediaUrls.length})',
+          author: author,
+        ),
+      );
+    }
+
+    return out;
   }
 
   static String? _bestIgImageUrl(dynamic imageVersions2) {
@@ -2269,12 +2539,13 @@ class DirectExtractors {
     return best;
   }
 
-  /// Parses Instagram `/api/v1/feed/user/` JSON items (photos, multi-slide
-  /// carousels, Reels & videos) into `SelectableMediaItem`s.
+  /// Parses Instagram `/api/v1/feed/user/` or `/api/v1/clips/user/` JSON items
+  /// (photos, multi-slide carousels, Reels & videos) into `SelectableMediaItem`s.
   static List<SelectableMediaItem> parseInstagramFeedV1Items(
     List<dynamic> rawItems, {
     required String fallbackAuthor,
     Map<String, String> headers = const {},
+    bool forceReel = false,
   }) {
     final out = <SelectableMediaItem>[];
     final seenCodes = <String>{};
@@ -2290,7 +2561,7 @@ class DirectExtractors {
       final caption = raw['caption']?['text']?.toString().trim() ?? '';
       final mediaType = (raw['media_type'] as num?)?.toInt() ?? 1;
       final productType = raw['product_type']?.toString().toLowerCase() ?? '';
-      final isReel = productType == 'clips';
+      final isReel = forceReel || productType == 'clips';
 
       final mediaUrls = <String>[];
       String? thumb = _bestIgImageUrl(raw['image_versions2']);
@@ -2466,6 +2737,20 @@ class DirectExtractors {
     try {
       final canonical = await resolveInstagramUrl(url);
       final lowerCanon = canonical.toLowerCase();
+
+      // Direct Highlight link (`instagram.com/stories/highlights/<id>/`) — read-only GET!
+      final hlMatch = RegExp(
+        r'/stories/highlights/(\d+)',
+        caseSensitive: false,
+      ).firstMatch(canonical);
+      if (hlMatch != null) {
+        return await _extractInstagramSingleHighlight(
+          canonical,
+          hlMatch.group(1)!,
+          cookieHeader: cookieHeader,
+        );
+      }
+
       final isReelUrl = lowerCanon.contains('/reel/') ||
           lowerCanon.contains('/reels/') ||
           lowerCanon.contains('/tv/');
@@ -2496,6 +2781,110 @@ class DirectExtractors {
         return embedInfo;
       }
       return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Extracts a single Instagram Sorotan / Highlight link directly via read-only
+  /// `reels_media` GET (never calls `/seen/`!).
+  Future<MediaInfo?> _extractInstagramSingleHighlight(
+    String canonicalUrl,
+    String highlightId, {
+    String cookieHeader = '',
+  }) async {
+    if (cookieHeader.isEmpty) return null;
+    try {
+      String csrf = '';
+      final m = RegExp(r'(?:^|;\s*)csrftoken=([^;]+)').firstMatch(cookieHeader);
+      if (m != null) csrf = m.group(1)!.trim();
+      final apiHeaders = <String, String>{
+        'User-Agent': _desktopChromeUa,
+        'Accept': '*/*',
+        'X-IG-App-ID': '936619743392459',
+        'X-ASBD-ID': '129477',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Referer': 'https://www.instagram.com/',
+        if (csrf.isNotEmpty) 'X-CSRFToken': csrf,
+        'Cookie': cookieHeader,
+      };
+      final mediaHeaders = <String, String>{
+        'User-Agent': _desktopChromeUa,
+        'Referer': 'https://www.instagram.com/',
+        'Cookie': cookieHeader,
+      };
+
+      final hlParam = Uri.encodeQueryComponent('highlight:$highlightId');
+      final res = await _dio.get<dynamic>(
+        'https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$hlParam',
+        options: Options(
+          headers: apiHeaders,
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      );
+      if (res.statusCode != 200) return null;
+      final body = res.data is String ? jsonDecode(res.data as String) : res.data;
+      if (body is! Map) return null;
+
+      final parsed = parseInstagramHighlightsPayload(
+        body,
+        fallbackAuthor: 'Instagram',
+        headers: mediaHeaders,
+      );
+      if (parsed.isEmpty) return null;
+      final hl = parsed.first;
+      final urls = hl.galleryUrls;
+      if (urls.isEmpty) return null;
+
+      final selectable = <SelectableMediaItem>[];
+      for (int i = 0; i < urls.length; i++) {
+        final u = urls[i];
+        final isVid = u.toLowerCase().contains('.mp4') ||
+            u.toLowerCase().contains('/v/t50.');
+        selectable.add(
+          SelectableMediaItem(
+            id: 'ig_hl_${highlightId}_$i',
+            title: '${hl.title} (${i + 1})',
+            thumbnailUrl: isVid ? hl.thumbnailUrl : u,
+            directUrl: u,
+            extension: isVid ? 'mp4' : 'jpg',
+            kind: isVid ? MediaKind.video : MediaKind.image,
+            engine: DownloadEngine.directHttp,
+            headers: mediaHeaders,
+            badgeLabel: isVid ? 'Video ${i + 1}' : 'Foto ${i + 1}',
+            author: hl.author,
+          ),
+        );
+      }
+
+      return MediaInfo(
+        originalUrl: canonicalUrl,
+        platform: MediaPlatform.instagram,
+        title: hl.title,
+        author: hl.author ?? 'Instagram',
+        thumbnailUrl: hl.thumbnailUrl,
+        thumbnailHeaders: mediaHeaders,
+        extractorLabel: 'Instagram Sorotan',
+        options: [
+          MediaFormatOption(
+            id: 'ig_hl_all_$highlightId',
+            label: 'Semua Media Sorotan (${urls.length} file)',
+            subtitle: 'Foto & Video HD • Instagram Sorotan',
+            extension: hl.extension,
+            kind: hl.kind,
+            engine: DownloadEngine.directHttp,
+            directUrl: urls.first,
+            galleryUrls: urls,
+            headers: mediaHeaders,
+          ),
+        ],
+        selectableItems: selectable,
+        creatorProfileUrl: (hl.author != null &&
+                hl.author!.isNotEmpty &&
+                hl.author != 'Instagram')
+            ? 'https://www.instagram.com/${hl.author}/'
+            : null,
+      );
     } catch (_) {
       return null;
     }

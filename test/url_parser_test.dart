@@ -876,6 +876,84 @@ void main() {
       expect(xItems[1].kind, MediaKind.video);
       expect(xItems[1].badgeLabel, '0:32');
       expect(xItems[1].directUrl, 'https://video.twimg.com/hd.mp4');
+
+      // 4) Instagram Highlights (Sorotan) parser + canonical marker key
+      expect(
+        canonicalMarkerKey(
+          'https://www.instagram.com/stories/highlights/179888777666/',
+        ),
+        'ig_hl:179888777666',
+      );
+      final hlItems = DirectExtractors.parseInstagramHighlightsPayload(
+        {
+          'reels_media': [
+            {
+              'id': 'highlight:179888777666',
+              'title': 'Travel Japan',
+              'user': {'username': 'art_creator'},
+              'cover_media': {
+                'cropped_image_version': {'url': 'https://cdn.ig/hl_cover.jpg'},
+              },
+              'items': [
+                {
+                  'image_versions2': {
+                    'candidates': [
+                      {'url': 'https://cdn.ig/hl_1.jpg', 'width': 1080, 'height': 1920},
+                    ],
+                  },
+                },
+                {
+                  'video_versions': [
+                    {'url': 'https://cdn.ig/hl_2_hd.mp4', 'width': 1080},
+                  ],
+                  'image_versions2': {
+                    'candidates': [
+                      {'url': 'https://cdn.ig/hl_2_thumb.jpg', 'width': 720, 'height': 1280},
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        fallbackAuthor: 'art_creator',
+      );
+      expect(hlItems.length, 1);
+      expect(hlItems.first.title, 'Sorotan: Travel Japan');
+      expect(hlItems.first.badgeLabel, 'Sorotan (2)');
+      expect(hlItems.first.markerKey, 'ig_hl:179888777666');
+      expect(hlItems.first.galleryUrls, [
+        'https://cdn.ig/hl_1.jpg',
+        'https://cdn.ig/hl_2_hd.mp4',
+      ]);
+      expect(hlItems.first.engine, DownloadEngine.directHttp);
+
+      // 5) Dedicated Reels tab (`clips/user`, forceReel: true)
+      final reelsTabItems = DirectExtractors.parseInstagramFeedV1Items(
+        [
+          {
+            'code': 'ONLYREEL88',
+            'media_type': 2,
+            'video_duration': 18,
+            'user': {'username': 'art_creator'},
+            'image_versions2': {
+              'candidates': [
+                {'url': 'https://cdn.ig/r_cover.jpg', 'width': 720, 'height': 1280},
+              ],
+            },
+            'video_versions': [
+              {'url': 'https://cdn.ig/only_reel.mp4', 'width': 1080},
+            ],
+          },
+        ],
+        fallbackAuthor: 'art_creator',
+        forceReel: true,
+      );
+      expect(reelsTabItems.single.badgeLabel, 'Reel 0:18');
+      expect(
+        reelsTabItems.single.sourcePostUrl,
+        'https://www.instagram.com/reel/ONLYREEL88/',
+      );
     });
   });
 }

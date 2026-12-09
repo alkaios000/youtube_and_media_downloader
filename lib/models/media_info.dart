@@ -252,6 +252,10 @@ String canonicalMarkerKey(String rawUrl) {
       .firstMatch(trimmed);
   if (ytWatch != null) return 'yt:${ytWatch.group(1)}';
 
+  final igHighlight =
+      RegExp(r'instagram\.com/stories/highlights/(\d+)').firstMatch(trimmed);
+  if (igHighlight != null) return 'ig_hl:${igHighlight.group(1)}';
+
   final igCode = RegExp(r'instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]{5,30})')
       .firstMatch(trimmed);
   if (igCode != null) return 'ig:${igCode.group(1)}';

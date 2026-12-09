@@ -103,13 +103,29 @@ class MediaExtractorService {
       }
     }
 
-    // 4. Instagram single Reel / Post / Carousel
+    // 4. Instagram single Reel / Post / Carousel / Highlight
     if (platform == MediaPlatform.instagram) {
       final canonicalUrl = await _direct.resolveInstagramUrl(cleanUrl);
       final lowerCanon = canonicalUrl.toLowerCase();
+      final isHighlightUrl = lowerCanon.contains('/stories/highlights/');
       final isReelUrl = lowerCanon.contains('/reel/') ||
           lowerCanon.contains('/reels/') ||
           lowerCanon.contains('/tv/');
+
+      // For Highlights, call read-only Highlight API first (never sends /seen/!)
+      if (isHighlightUrl) {
+        final igCookie = await _safeCookieHeader('https://www.instagram.com/');
+        final directHl = await _direct.extractInstagramDirect(
+          canonicalUrl,
+          cookieHeader: igCookie,
+        );
+        if (directHl != null && directHl.options.isNotEmpty) {
+          return directHl;
+        }
+        throw Exception(
+          'Sorotan Instagram memerlukan login akun. Tekan "Login Browser Instagram" sekali saja, lalu ulangi.',
+        );
+      }
 
       // Attempt A: yt-dlp (returns real MP4 video+audio for Reels when accessible / logged in)
       try {
