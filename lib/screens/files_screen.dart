@@ -1165,9 +1165,19 @@ class _FilesScreenState extends State<FilesScreen> {
             tooltip: 'Pilih banyak',
           ),
         IconButton(
-          onPressed: () => widget.manager.refreshManagedFiles(force: true),
-          icon: const Icon(Icons.refresh_rounded),
-          tooltip: 'Segarkan folder',
+          onPressed: widget.manager.isLoadingFiles
+              ? null
+              : () => widget.manager.refreshManagedFiles(force: true),
+          icon: widget.manager.isLoadingFiles
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                )
+              : const Icon(Icons.refresh_rounded),
+          tooltip: widget.manager.isLoadingFiles
+              ? 'Sedang menyegarkan...'
+              : 'Segarkan folder',
         ),
       ],
     );

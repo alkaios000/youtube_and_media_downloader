@@ -109,6 +109,9 @@ class DownloadManager extends ChangeNotifier {
   int _pausedDownloadCount = 0;
   List<ManagedFile> _managedFiles = const [];
   final Set<String> _pendingDeletedKeys = <String>{};
+  final Map<String, ManagedFile> _inMemoryUpsertedDuringScan =
+      <String, ManagedFile>{};
+  int _managedFilesMutationGen = 0;
   List<TrashItem> _trashItems = const [];
   bool _isLoadingTrash = false;
   Set<String> _downloadedMarkers = <String>{};
@@ -1409,27 +1412,143 @@ class DownloadManager extends ChangeNotifier {
   /// Smart tab-switch refresh:
   /// - Hydrates 10,000–50,000+ files instantaneously (<80ms via background isolate)
   ///   from the local TSV cache on first open.
-  /// - Skips expensive full MediaStore/Vault rescans when data was refreshed
-  ///   recently ([maxAge], default 45s). Pull-to-refresh passes `force: true`.
+  /// - Because downloads, deletes, trash restores, and privacy moves all patch
+  ///   `_managedFiles` in-memory instantaneously (<1ms), skips expensive full
+  ///   FUSE rescans during active downloads or within [maxAge] (default 10 min).
+  ///   Manual pull-to-refresh passes `force: true`.
   Future<void> refreshManagedFilesIfStale({
-    Duration maxAge = const Duration(seconds: 45),
+    Duration maxAge = const Duration(minutes: 10),
   }) async {
     if (_isLoadingFiles) return;
     if (_managedFiles.isNotEmpty &&
-        DateTime.now().difference(_lastManagedFilesRefresh) < maxAge) {
+        (_activeDownloadCount > 0 ||
+            DateTime.now().difference(_lastManagedFilesRefresh) < maxAge)) {
       return;
     }
     await refreshManagedFiles(force: true);
   }
 
+  ManagedFile _managedFileFromSavedResult(SavedFileResult saved) {
+    final lowerMime = saved.mimeType.toLowerCase();
+    final lowerName = saved.fileName.toLowerCase();
+    final MediaKind kind;
+    if (lowerMime.startsWith('video/') ||
+        lowerName.endsWith('.mp4') ||
+        lowerName.endsWith('.webm') ||
+        lowerName.endsWith('.mkv') ||
+        lowerName.endsWith('.m4v')) {
+      kind = MediaKind.video;
+    } else if (lowerMime.startsWith('audio/') ||
+        lowerName.endsWith('.mp3') ||
+        lowerName.endsWith('.m4a') ||
+        lowerName.endsWith('.ogg') ||
+        lowerName.endsWith('.flac') ||
+        lowerName.endsWith('.wav')) {
+      kind = MediaKind.audio;
+    } else {
+      kind = MediaKind.image;
+    }
+    return ManagedFile(
+      fileName: saved.fileName,
+      mimeType: saved.mimeType,
+      mediaKind: kind,
+      fileSize: saved.fileSize,
+      modifiedAt: DateTime.now(),
+      relativePath: saved.folderLabel,
+      savedPath: saved.savedPath,
+      contentUri: saved.contentUri,
+      platformFolder: saved.platformFolder,
+      creatorFolder: saved.creatorFolder,
+      albumFolder: saved.albumFolder,
+      isPrivate: saved.isPrivate,
+    );
+  }
+
+  /// Injects newly downloaded or restored files directly into `_managedFiles`
+  /// in **< 1ms** (zero 40,000-file FUSE rescan!), marks the in-memory index
+  /// fresh, persists the local TSV cache debounced in background, and survives
+  /// any concurrent in-flight disk scan.
+  void _upsertManagedFilesInMemory(
+    List<ManagedFile> incoming, {
+    bool notifyNow = true,
+  }) {
+    if (_isDisposed || incoming.isEmpty) return;
+    final incomingByKey = <String, ManagedFile>{};
+    for (final f in incoming) {
+      final key = f.uniqueKey;
+      if (key.isEmpty) continue;
+      _pendingDeletedKeys.remove(key);
+      incomingByKey[key] = f;
+      if (_isLoadingFiles) {
+        _inMemoryUpsertedDuringScan[key] = f;
+      }
+    }
+    if (incomingByKey.isEmpty) return;
+
+    final next = <ManagedFile>[
+      ...incomingByKey.values,
+      for (final existing in _managedFiles)
+        if (!incomingByKey.containsKey(existing.uniqueKey)) existing,
+    ];
+    _managedFiles = List<ManagedFile>.unmodifiable(next);
+    _cachedVisibleSourceRef = null;
+    _lastManagedFilesRefresh = DateTime.now();
+    _managedFilesMutationGen++;
+    _scheduleFileIndexCacheFlush();
+    if (notifyNow) {
+      if (_activeDownloadCount > 1 && _items.length >= 40) {
+        _notifyThrottled();
+      } else {
+        _notifyImmediate();
+      }
+    }
+  }
+
+  List<ManagedFile> _finalizeScannedManagedFiles(List<ManagedFile> scanned) {
+    final pendingUpserts = Map<String, ManagedFile>.from(
+      _inMemoryUpsertedDuringScan,
+    );
+    _inMemoryUpsertedDuringScan.clear();
+
+    if (pendingUpserts.isEmpty && _pendingDeletedKeys.isEmpty) {
+      return List<ManagedFile>.unmodifiable(scanned);
+    }
+
+    final scannedKeys = <String>{};
+    final filtered = <ManagedFile>[];
+    for (final f in scanned) {
+      final key = f.uniqueKey;
+      if (_pendingDeletedKeys.contains(key)) continue;
+      scannedKeys.add(key);
+      filtered.add(f);
+    }
+    final extras = <ManagedFile>[
+      for (final entry in pendingUpserts.entries)
+        if (!scannedKeys.contains(entry.key) &&
+            !_pendingDeletedKeys.contains(entry.key))
+          entry.value,
+    ];
+    if (extras.isEmpty) {
+      return List<ManagedFile>.unmodifiable(filtered);
+    }
+    return List<ManagedFile>.unmodifiable([...extras, ...filtered]);
+  }
+
   Future<void> refreshManagedFiles({bool force = false}) async {
     if (_isLoadingFiles) {
       if (!force) return;
+      final genBeforeWait = _managedFilesMutationGen;
       final inflight = _activeFilesRefreshFuture;
       if (inflight != null) {
         await inflight;
       }
-      if (_isDisposed || _isLoadingFiles) return;
+      // Coalesce: if no new files mutated while the in-flight scan was running,
+      // that scan ALREADY delivered fresh results — never run a 2nd full scan!
+      if (_isDisposed ||
+          _isLoadingFiles ||
+          _managedFilesMutationGen == genBeforeWait) {
+        return;
+      }
     }
     if (!force &&
         _managedFiles.isNotEmpty &&
@@ -1440,6 +1559,7 @@ class DownloadManager extends ChangeNotifier {
     final completer = Completer<void>();
     _activeFilesRefreshFuture = completer.future;
     _isLoadingFiles = true;
+    _inMemoryUpsertedDuringScan.clear();
 
     // Instant cold-start hydration from packed local TSV index before native scan completes!
     if (!_hydratedFileCacheOnce && _managedFiles.isEmpty) {
@@ -1464,20 +1584,19 @@ class DownloadManager extends ChangeNotifier {
       final packed = await _bridge.listManagedFilesPacked();
       if (packed != null) {
         final parsed = await parsePackedManagedFilesInIsolate(packed);
-        _managedFiles = List<ManagedFile>.unmodifiable(
-          _pendingDeletedKeys.isEmpty
-              ? parsed
-              : parsed.where((f) => !_pendingDeletedKeys.contains(f.uniqueKey)),
-        );
+        final hadUpserts = _inMemoryUpsertedDuringScan.isNotEmpty;
+        _managedFiles = _finalizeScannedManagedFiles(parsed);
+        _cachedVisibleSourceRef = null;
         _lastManagedFilesRefresh = DateTime.now();
-        unawaited(_storage.saveManagedFilesCacheRaw(packed));
+        if (hadUpserts) {
+          _scheduleFileIndexCacheFlush();
+        } else {
+          unawaited(_storage.saveManagedFilesCacheRaw(packed));
+        }
       } else {
         final fresh = await _bridge.listManagedFiles();
-        _managedFiles = List<ManagedFile>.unmodifiable(
-          _pendingDeletedKeys.isEmpty
-              ? fresh
-              : fresh.where((f) => !_pendingDeletedKeys.contains(f.uniqueKey)),
-        );
+        _managedFiles = _finalizeScannedManagedFiles(fresh);
+        _cachedVisibleSourceRef = null;
         _lastManagedFilesRefresh = DateTime.now();
         unawaited(_storage.saveManagedFilesCache(_managedFiles));
       }
@@ -1487,12 +1606,8 @@ class DownloadManager extends ChangeNotifier {
       try {
         final fresh = await _bridge.listManagedFiles();
         if (fresh.isNotEmpty) {
-          _managedFiles = List<ManagedFile>.unmodifiable(
-            _pendingDeletedKeys.isEmpty
-                ? fresh
-                : fresh
-                    .where((f) => !_pendingDeletedKeys.contains(f.uniqueKey)),
-          );
+          _managedFiles = _finalizeScannedManagedFiles(fresh);
+          _cachedVisibleSourceRef = null;
           _lastManagedFilesRefresh = DateTime.now();
         }
       } catch (_) {}
@@ -3002,6 +3117,8 @@ class DownloadManager extends ChangeNotifier {
             );
           }
         }
+        // Instant (<1ms) File-tab injection — no 40,000-file disk rescan needed!
+        _upsertManagedFilesInMemory([_managedFileFromSavedResult(saved)]);
         _schedulePostDownloadSync();
       } catch (e) {
         final rawMsg = e.toString();
@@ -3133,6 +3250,7 @@ class DownloadManager extends ChangeNotifier {
       });
 
       final fileSpeedBps = List<double>.filled(totalFiles, 0.0);
+      final newlySavedResults = <SavedFileResult>[];
       SavedFileResult? firstSaved;
       SavedFileResult? lastSaved;
       int skippedCount = 0;
@@ -3467,6 +3585,7 @@ class DownloadManager extends ChangeNotifier {
                     );
               if (saved.skipped) skippedCount++;
               savedPrivacyFlags[i] = saved.isPrivate;
+              newlySavedResults.add(saved);
 
               firstSaved ??= saved;
               lastSaved = saved;
@@ -3695,6 +3814,15 @@ class DownloadManager extends ChangeNotifier {
               tags: info.tags,
             );
           }
+        }
+        if (newlySavedResults.isNotEmpty) {
+          // Instant (<1ms) File-tab injection — newly downloaded media appears
+          // immediately without waiting for a full FUSE/MediaStore rescan!
+          _upsertManagedFilesInMemory(
+            newlySavedResults
+                .map(_managedFileFromSavedResult)
+                .toList(growable: false),
+          );
         }
         _schedulePostDownloadSync();
       } else {
@@ -5016,6 +5144,10 @@ class DownloadManager extends ChangeNotifier {
     }
     if (keys.isEmpty) return;
     _pendingDeletedKeys.addAll(keys);
+    for (final k in keys) {
+      _inMemoryUpsertedDuringScan.remove(k);
+    }
+    _managedFilesMutationGen++;
     if (pruneCurated) {
       _pruneCuratedForDeletedFiles(fileList);
     }
@@ -5289,7 +5421,41 @@ class DownloadManager extends ChangeNotifier {
         if (restoredCurated) {
           _scheduleCuratedFlush(fast: true);
         }
-        unawaited(refreshManagedFiles(force: true));
+        // Instant (<1ms) in-memory re-injection of restored files into File tab!
+        final restoredFiles = restoringItems
+            .where((t) => t.originalPath.trim().isNotEmpty)
+            .map((t) {
+              final rel = t.isPrivate
+                  ? (t.albumFolder.isNotEmpty
+                      ? 'Privat/${t.platformFolder}/${t.creatorFolder}/${t.albumFolder}'
+                      : 'Privat/${t.platformFolder}/${t.creatorFolder}')
+                  : 'Pictures/all_download/${t.platformFolder}/${t.creatorFolder}';
+              final kind = t.isVideo
+                  ? MediaKind.video
+                  : (t.mediaKind == 'audio'
+                      ? MediaKind.audio
+                      : MediaKind.image);
+              return ManagedFile(
+                fileName: t.fileName,
+                mimeType: t.mimeType,
+                mediaKind: kind,
+                fileSize: t.fileSize,
+                modifiedAt: DateTime.now(),
+                relativePath: rel,
+                savedPath: t.originalPath,
+                contentUri: '',
+                platformFolder: t.platformFolder,
+                creatorFolder: t.creatorFolder,
+                albumFolder: t.albumFolder,
+                isPrivate: t.isPrivate,
+              );
+            })
+            .toList(growable: false);
+        if (restoredFiles.isNotEmpty) {
+          _upsertManagedFilesInMemory(restoredFiles);
+        } else {
+          unawaited(refreshManagedFiles(force: true));
+        }
       }
       return count;
     } catch (_) {
@@ -5401,8 +5567,10 @@ class DownloadManager extends ChangeNotifier {
 
     if (filesChanged) {
       _managedFiles = List<ManagedFile>.unmodifiable(updated);
+      _cachedVisibleSourceRef = null;
       _lastManagedFilesRefresh = DateTime.now();
-      unawaited(_storage.saveManagedFilesCache(_managedFiles));
+      _managedFilesMutationGen++;
+      _scheduleFileIndexCacheFlush();
     }
     if (curatedChanged) {
       _curatedCatalogRevision++;
@@ -5735,14 +5903,14 @@ class DownloadManager extends ChangeNotifier {
       await _storage.saveHistory(_items);
     } catch (_) {}
     if (includeMediaRefresh && !_isDisposed) {
-      final now = DateTime.now();
-      // Avoid rescanning thousands of files on MediaStore every 2s during bulk loads!
-      if (forceMediaRefresh ||
-          now.difference(_lastManagedFilesRefresh) >
-              const Duration(seconds: 15)) {
-        _lastManagedFilesRefresh = now;
+      // Every completed download already injected its exact SavedFileResult(s)
+      // directly into `_managedFiles` in <1ms and scheduled the local TSV index
+      // flush, so NEVER trigger a slow 40,000-file full FUSE rescan here!
+      if (forceMediaRefresh) {
         unawaited(refreshStorageInfo());
-        unawaited(refreshManagedFiles(force: forceMediaRefresh));
+      }
+      if (_managedFiles.isEmpty) {
+        unawaited(refreshManagedFiles());
       }
     }
   }

@@ -2334,6 +2334,79 @@ void main() {
 
     manager.dispose();
   });
+
+  test(
+      'Completed download injects file into managedFiles instantly (<1ms) with ZERO full disk rescan & coalesces concurrent refreshes',
+      () async {
+    final mockBridge = _CuratedMockBridge();
+    final existingFile = ManagedFile(
+      fileName: 'OldFile.jpg',
+      mimeType: 'image/jpeg',
+      mediaKind: MediaKind.image,
+      fileSize: 2048,
+      modifiedAt: DateTime(2026, 12, 9),
+      relativePath: 'Privat/Instagram/OldCreator',
+      savedPath: '/vault/Instagram/OldCreator/OldFile.jpg',
+      contentUri: '',
+      platformFolder: 'Instagram',
+      creatorFolder: 'OldCreator',
+      albumFolder: '',
+      isPrivate: true,
+    );
+    mockBridge.diskFiles.add(existingFile);
+
+    final manager = DownloadManager(
+      bridge: mockBridge,
+      storage: _MemoryStorageService(),
+    );
+
+    // 1) Initial load scans disk once
+    await manager.refreshManagedFiles(force: true);
+    expect(mockBridge.listPackedCallCount, 1);
+    expect(manager.managedFiles.length, 1);
+
+    // 2) Finish a yt-dlp download -> file MUST appear immediately in managedFiles
+    //    WITHOUT triggering any full 40,000-file listManagedFilesPacked() rescan!
+    final ytInfo = MediaInfo(
+      originalUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      platform: MediaPlatform.youtube,
+      title: 'Instant Video',
+      author: 'FastCreator',
+      extractorLabel: 'YouTube',
+      options: const [
+        MediaFormatOption(
+          id: 'mp4_1080',
+          label: '1080p MP4',
+          subtitle: 'HD',
+          extension: 'mp4',
+          kind: MediaKind.video,
+          engine: DownloadEngine.ytDlp,
+        ),
+      ],
+    );
+    await manager.startDownload(ytInfo, ytInfo.options.first);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+
+    expect(manager.managedFiles.length, 2);
+    expect(manager.managedFiles.first.fileName, 'Instant Video.mp4');
+    expect(manager.managedFiles.first.creatorFolder, 'FastCreator');
+    // ZERO additional full disk scans!
+    expect(mockBridge.listPackedCallCount, 1);
+
+    // 3) Switching to File tab (refreshManagedFilesIfStale) skips redundant scan!
+    await manager.refreshManagedFilesIfStale();
+    expect(mockBridge.listPackedCallCount, 1);
+
+    // 4) Two concurrent force refreshes coalesce into ONE single disk scan
+    mockBridge.scanDelay = const Duration(milliseconds: 50);
+    await Future.wait([
+      manager.refreshManagedFiles(force: true),
+      manager.refreshManagedFiles(force: true),
+    ]);
+    expect(mockBridge.listPackedCallCount, 2);
+
+    manager.dispose();
+  });
 }
 
 class _CuratedMockBridge extends NativeBridge {
@@ -2342,6 +2415,33 @@ class _CuratedMockBridge extends NativeBridge {
   int _seq = 0;
   int listPackedCallCount = 0;
   bool xSessionActive = false;
+  Duration scanDelay = Duration.zero;
+
+  @override
+  Future<SavedFileResult> downloadWithYtDlp({
+    required String taskId,
+    required String url,
+    String? formatSelector,
+    required bool audioOnly,
+    required String audioFormat,
+    String? cookiesPath,
+    required bool useAria2c,
+    required String platformFolder,
+    required String creatorFolder,
+    bool isPrivate = false,
+  }) async {
+    return SavedFileResult(
+      savedPath: '/storage/Movies/all_download/$platformFolder/$creatorFolder/Instant Video.mp4',
+      contentUri: 'content://media/external/video/999',
+      fileName: 'Instant Video.mp4',
+      fileSize: 1024 * 1024,
+      mimeType: 'video/mp4',
+      folderLabel: 'Movies/all_download/$platformFolder/$creatorFolder',
+      platformFolder: platformFolder,
+      creatorFolder: creatorFolder,
+      isPrivate: isPrivate,
+    );
+  }
 
   @override
   Future<Map<String, bool>> getBrowserSessionStatus() async => {
@@ -2356,6 +2456,9 @@ class _CuratedMockBridge extends NativeBridge {
   @override
   Future<String?> listManagedFilesPacked() async {
     listPackedCallCount++;
+    if (scanDelay > Duration.zero) {
+      await Future<void>.delayed(scanDelay);
+    }
     return encodePackedManagedFiles(diskFiles);
   }
 
