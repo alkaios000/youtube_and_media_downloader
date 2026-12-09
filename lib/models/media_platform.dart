@@ -318,13 +318,22 @@ class UrlParser {
         );
 
       case MediaPlatform.douyin:
-        if (lowerPath.startsWith('/user/')) {
+        final secUidQuery = uri.queryParameters['sec_uid']?.trim();
+        if (lowerPath.startsWith('/user/') ||
+            lowerPath.startsWith('/share/user/') ||
+            (secUidQuery != null && secUidQuery.isNotEmpty && !lowerPath.contains('/video/') && !lowerPath.contains('/note/'))) {
+          final userIdx = segments.indexWhere((s) => s.toLowerCase() == 'user');
+          final secUid = (secUidQuery != null && secUidQuery.isNotEmpty)
+              ? secUidQuery
+              : (userIdx >= 0 && userIdx + 1 < segments.length
+                  ? segments[userIdx + 1]
+                  : null);
           return LinkDetection(
             cleanUrl: url,
             platform: platform,
             kind: LinkKind.profile,
             contentLabel: 'Profil (Mode Massal)',
-            usernameHint: segments.length > 1 ? segments[1] : null,
+            usernameHint: secUid,
           );
         }
         return LinkDetection(

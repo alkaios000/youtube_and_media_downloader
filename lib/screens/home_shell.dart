@@ -261,6 +261,7 @@ class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
                 unawaited(widget.manager.refreshTrashItemsIfStale());
               } else if (index == 3) {
                 widget.manager.refreshStorageInfo();
+                widget.manager.refreshBrowserSessions();
               }
             },
             destinations: [

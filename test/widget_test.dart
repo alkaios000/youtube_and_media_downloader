@@ -2229,6 +2229,111 @@ void main() {
 
     manager.dispose();
   });
+
+  testWidgets(
+      'Bulk profile preview (>12 items inside SingleChildScrollView) has zero Scrollbar error & X session turns active blue',
+      (WidgetTester tester) async {
+    // 1) Sanitize headers: strips Cookie on public CDNs & strips non-ASCII chars
+    final cleanedIg = sanitizeThumbnailHeaders(
+      'https://scontent-sin6-2.cdninstagram.com/v/t51.2885-15/pic.jpg',
+      const {
+        'User-Agent': 'Chrome/131',
+        'Cookie': 'sessionid=abc; bad=中文\r\n',
+        'Referer': 'https://www.instagram.com/',
+      },
+    );
+    expect(cleanedIg?.containsKey('Cookie'), isFalse);
+    expect(cleanedIg?['Referer'], 'https://www.instagram.com/');
+
+    final cleanedDy = sanitizeThumbnailHeaders(
+      'https://p3-pc.douyinpic.com/img/tos-cn/photo.jpeg',
+      const {'Cookie': 'ttwid=123\u4e2d\u6587'},
+    );
+    expect(cleanedDy?.containsKey('Cookie'), isFalse);
+    expect(cleanedDy?['Referer'], 'https://www.douyin.com/');
+
+    // 2) Render MediaPreviewCard with 30 profile items inside SingleChildScrollView
+    //    (previously crashed Scrollbar/PrimaryScrollController when items.length > 12!)
+    final bulkItems = List<SelectableMediaItem>.generate(
+      30,
+      (i) => SelectableMediaItem(
+        id: 'prof_item_$i',
+        title: i.isEven ? 'Douyin Video #$i' : 'Douyin Foto Slideshow #$i',
+        sourcePostUrl: i.isEven
+            ? 'https://www.douyin.com/video/74000000000000000$i'
+            : 'https://www.douyin.com/note/74000000000000000$i',
+        extension: i.isEven ? 'mp4' : 'jpg',
+        kind: i.isEven ? MediaKind.video : MediaKind.image,
+        engine: DownloadEngine.directHttp,
+        badgeLabel: i.isEven ? '0:25' : '4 Foto',
+        author: 'CreatorMix',
+      ),
+    );
+    final bulkInfo = MediaInfo(
+      originalUrl: 'https://www.douyin.com/user/MS4wLjABAAAA',
+      platform: MediaPlatform.douyin,
+      title: 'Profil Douyin @CreatorMix (30 media)',
+      author: 'CreatorMix',
+      extractorLabel: 'Douyin Browser Profil',
+      options: const [],
+      selectableItems: bulkItems,
+      isBulkProfile: true,
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme(),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: MediaPreviewCard(
+              info: bulkInfo,
+              initialOption: null,
+              onDownloadOption: (_) {},
+              onDownloadSelectedPhotos: (_) {},
+              onDownloadBulkProfile: (_, _) {},
+              onDismiss: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Unduh Massal (30 Media)'), findsOneWidget);
+
+    // Long-press opens quick preview modal cleanly without errors
+    await tester.longPress(find.text('0:25').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Douyin Video #0'), findsOneWidget);
+    await tester.tap(find.text('Tutup'));
+    await tester.pumpAndSettle();
+
+    // 3) X session active status renders FilledButton ("X Aktif") instead of tonal
+    final mockBridge = _CuratedMockBridge()..xSessionActive = true;
+    final manager = DownloadManager(
+      bridge: mockBridge,
+      storage: _MemoryStorageService(),
+    );
+    await manager.refreshBrowserSessions();
+    expect(manager.xLoggedIn, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: AppTheme.darkTheme(),
+        home: Scaffold(body: SettingsScreen(manager: manager)),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.text('Akun & Login Platform'));
+    await tester.pumpAndSettle();
+    expect(find.text('X Aktif'), findsOneWidget);
+    final xBtn = tester.widget<FilledButton>(
+      find.ancestor(of: find.text('X Aktif'), matching: find.byType(FilledButton)),
+    );
+    expect(xBtn, isNotNull);
+
+    manager.dispose();
+  });
 }
 
 class _CuratedMockBridge extends NativeBridge {
@@ -2236,6 +2341,17 @@ class _CuratedMockBridge extends NativeBridge {
   final Map<String, ManagedFile> trashedById = {};
   int _seq = 0;
   int listPackedCallCount = 0;
+  bool xSessionActive = false;
+
+  @override
+  Future<Map<String, bool>> getBrowserSessionStatus() async => {
+        'instagram': false,
+        'douyin': false,
+        'facebook': false,
+        'pixiv': false,
+        'tiktok': false,
+        'x': xSessionActive,
+      };
 
   @override
   Future<String?> listManagedFilesPacked() async {

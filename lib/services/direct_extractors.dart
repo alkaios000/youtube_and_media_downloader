@@ -1053,8 +1053,40 @@ class DirectExtractors {
   }
 
   // ===========================================================================
-  // DOUYIN: Direct mobile share extractor
+  // DOUYIN: Redirect resolver & direct mobile share extractor
   // ===========================================================================
+
+  /// Resolves Douyin short links (`v.douyin.com/...`) and normalizes shared
+  /// profile URLs (`/share/user/<secUid>`) to `https://www.douyin.com/user/<secUid>`
+  /// so shared profile links are automatically detected as Bulk Profile!
+  Future<String> resolveDouyinUrl(String url) async {
+    final lower = url.toLowerCase();
+    var resolved = url;
+    if (lower.contains('v.douyin.com') ||
+        lower.contains('iesdouyin.com/share/user/')) {
+      try {
+        resolved = await _resolveRedirects(url, userAgent: _mobileSafariUa);
+      } catch (_) {
+        resolved = url;
+      }
+    }
+    final uri = Uri.tryParse(resolved);
+    if (uri != null) {
+      final pathLower = uri.path.toLowerCase();
+      final secParam = uri.queryParameters['sec_uid']?.trim() ?? '';
+      if (secParam.isNotEmpty &&
+          !pathLower.contains('/video/') &&
+          !pathLower.contains('/note/')) {
+        return 'https://www.douyin.com/user/$secParam';
+      }
+      final m = RegExp(r'/(?:share/)?user/([^/?#]+)', caseSensitive: false)
+          .firstMatch(uri.path);
+      if (m != null && m.group(1)!.isNotEmpty) {
+        return 'https://www.douyin.com/user/${m.group(1)!}';
+      }
+    }
+    return resolved;
+  }
 
   Future<MediaInfo?> extractDouyin(String url) async {
     try {
@@ -1528,12 +1560,39 @@ class DirectExtractors {
         for (final v in videos) {
           if (v is! Map) continue;
           final vidId = v['video_id']?.toString() ?? '';
-          final playUrl = v['play']?.toString() ?? '';
-          if (!playUrl.startsWith('http')) continue;
           if (vidId.isNotEmpty && !seenIds.add(vidId)) continue;
           final title = (v['title']?.toString() ?? 'TikTok_$vidId').trim();
           final cover = v['cover']?.toString();
           final dur = (v['duration'] as num?)?.toInt() ?? 0;
+
+          final rawImgs = (v['images'] as List?)
+              ?.map((e) => e?.toString() ?? '')
+              .where((u) => u.startsWith('http'))
+              .toList();
+          if (rawImgs != null && rawImgs.isNotEmpty) {
+            items.add(
+              SelectableMediaItem(
+                id: 'ttp_${vidId.isNotEmpty ? vidId : items.length}',
+                title: title.isNotEmpty ? title : 'TikTok_$vidId',
+                thumbnailUrl: (cover != null && cover.startsWith('http'))
+                    ? cover
+                    : rawImgs.first,
+                directUrl: rawImgs.first,
+                galleryUrls: rawImgs,
+                sourcePostUrl: 'https://www.tiktok.com/@$cleanUser/photo/$vidId',
+                extension: _guessImageExt(rawImgs.first),
+                kind: MediaKind.image,
+                engine: DownloadEngine.directHttp,
+                badgeLabel: rawImgs.length > 1 ? '${rawImgs.length} Foto' : 'Foto',
+                author: cleanUser,
+              ),
+            );
+            addedThisPage++;
+            continue;
+          }
+
+          final playUrl = v['play']?.toString() ?? '';
+          if (!playUrl.startsWith('http')) continue;
           items.add(
             SelectableMediaItem(
               id: 'ttp_${vidId.isNotEmpty ? vidId : items.length}',
@@ -2066,40 +2125,61 @@ class DirectExtractors {
       'User-Agent': _desktopChromeUa,
       'Accept': '*/*',
       'Accept-Language': 'en-US,en;q=0.9',
+      'Origin': 'https://www.instagram.com',
+      'Referer': 'https://www.instagram.com/$cleanUser/',
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-origin',
       'X-IG-App-ID': '936619743392459',
       'X-ASBD-ID': '129477',
+      'X-IG-WWW-Claim': '0',
       'X-Requested-With': 'XMLHttpRequest',
-      'Referer': 'https://www.instagram.com/$cleanUser/',
       if (csrf.isNotEmpty) 'X-CSRFToken': csrf,
       if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
     };
-    final mediaHeaders = <String, String>{
+    // CDN media/thumbnail URLs do NOT require session cookies (and sending huge
+    // or non-ASCII cookies to cdninstagram.com/fbcdn.net can break previews!)
+    const mediaHeaders = <String, String>{
       'User-Agent': _desktopChromeUa,
       'Referer': 'https://www.instagram.com/',
-      if (cookieHeader.isNotEmpty) 'Cookie': cookieHeader,
     };
 
     final highlightItems = <SelectableMediaItem>[];
     final feedAndReelItems = <SelectableMediaItem>[];
-    final seenCodes = <String>{};
+    final indexById = <String, int>{};
     String resolvedUserId = '';
 
     void appendFeedItemList(List<SelectableMediaItem> parsed) {
       for (final it in parsed) {
-        if (seenCodes.add(it.id)) {
+        final existingIdx = indexById[it.id];
+        if (existingIdx == null) {
+          indexById[it.id] = feedAndReelItems.length;
           feedAndReelItems.add(it);
+        } else {
+          // Upgrade existing entry if the newer source (e.g. clips/user) has
+          // direct video URLs or better Reel metadata!
+          final prev = feedAndReelItems[existingIdx];
+          final betterMedia = it.galleryUrls.length > prev.galleryUrls.length ||
+              (prev.directUrl == null && it.directUrl != null);
+          final upgradeToReel =
+              !prev.badgeLabel.toLowerCase().startsWith('reel') &&
+                  it.badgeLabel.toLowerCase().startsWith('reel');
+          if (betterMedia || upgradeToReel) {
+            feedAndReelItems[existingIdx] = it;
+          }
         }
       }
     }
 
-    // 1. Paginated v1 username feed API (ALL photos, carousels & feed Reels!)
+    // 1. Paginated v1 username feed API (ALL photos, carousels & feed Reels — ZERO page limit!)
     try {
       String? maxId;
-      for (int page = 0; page < 18; page++) {
+      final seenCursors = <String>{};
+      while (true) {
         final qp = <String, dynamic>{'count': 33};
         if (maxId != null && maxId.isNotEmpty) qp['max_id'] = maxId;
 
-        final res = await _dio.get<dynamic>(
+        Response<dynamic> res = await _dio.get<dynamic>(
           'https://www.instagram.com/api/v1/feed/user/$cleanUser/username/',
           queryParameters: qp,
           options: Options(
@@ -2107,6 +2187,17 @@ class DirectExtractors {
             validateStatus: (s) => s != null && s < 500,
           ),
         );
+        if (res.statusCode == 429) {
+          await Future<void>.delayed(const Duration(milliseconds: 1600));
+          res = await _dio.get<dynamic>(
+            'https://www.instagram.com/api/v1/feed/user/$cleanUser/username/',
+            queryParameters: qp,
+            options: Options(
+              headers: apiHeaders,
+              validateStatus: (s) => s != null && s < 500,
+            ),
+          );
+        }
         if (res.statusCode != 200) break;
         final body =
             res.data is String ? jsonDecode(res.data as String) : res.data;
@@ -2140,7 +2231,7 @@ class DirectExtractors {
         if (!moreAvailable ||
             nextMaxId == null ||
             nextMaxId.isEmpty ||
-            nextMaxId == maxId ||
+            !seenCursors.add(nextMaxId) ||
             feedAndReelItems.length == before) {
           break;
         }
@@ -2183,15 +2274,16 @@ class DirectExtractors {
                 );
               }
 
-              // Fallback numeric feed if username feed returned nothing while logged in
+              // Fallback numeric feed if username feed returned nothing while logged in (ZERO page limit!)
               if (feedAndReelItems.length <= 12 &&
                   resolvedUserId.isNotEmpty &&
                   cookieHeader.isNotEmpty) {
                 String? maxId;
-                for (int page = 0; page < 18; page++) {
+                final seenCursors = <String>{};
+                while (true) {
                   final qp = <String, dynamic>{'count': 33};
                   if (maxId != null && maxId.isNotEmpty) qp['max_id'] = maxId;
-                  final feedRes = await _dio.get<dynamic>(
+                  Response<dynamic> feedRes = await _dio.get<dynamic>(
                     'https://www.instagram.com/api/v1/feed/user/$resolvedUserId/',
                     queryParameters: qp,
                     options: Options(
@@ -2199,6 +2291,17 @@ class DirectExtractors {
                       validateStatus: (s) => s != null && s < 500,
                     ),
                   );
+                  if (feedRes.statusCode == 429) {
+                    await Future<void>.delayed(const Duration(milliseconds: 1600));
+                    feedRes = await _dio.get<dynamic>(
+                      'https://www.instagram.com/api/v1/feed/user/$resolvedUserId/',
+                      queryParameters: qp,
+                      options: Options(
+                        headers: apiHeaders,
+                        validateStatus: (s) => s != null && s < 500,
+                      ),
+                    );
+                  }
                   if (feedRes.statusCode != 200) break;
                   final fBody = feedRes.data is String
                       ? jsonDecode(feedRes.data as String)
@@ -2219,7 +2322,7 @@ class DirectExtractors {
                   if (!more ||
                       nextId == null ||
                       nextId.isEmpty ||
-                      nextId == maxId ||
+                      !seenCursors.add(nextId) ||
                       feedAndReelItems.length == before) {
                     break;
                   }
@@ -2234,27 +2337,49 @@ class DirectExtractors {
     }
 
     // 3. Dedicated Reels Tab API (`api/v1/clips/user/`): captures ALL Reels
-    //    including Reels NOT shared to the main profile grid!
+    //    including Reels NOT shared to the main profile grid — ZERO page limit!
     if (resolvedUserId.isNotEmpty && cookieHeader.isNotEmpty) {
       try {
+        final reelsHeaders = <String, String>{
+          ...apiHeaders,
+          'Referer': 'https://www.instagram.com/$cleanUser/reels/',
+        };
         String? clipsMaxId;
-        for (int page = 0; page < 15; page++) {
+        final seenCursors = <String>{};
+        String pageSize = '30';
+        while (true) {
           final formData = <String, dynamic>{
             'target_user_id': resolvedUserId,
-            'page_size': '30',
+            'page_size': pageSize,
             'include_feed_video': 'true',
             if (clipsMaxId != null && clipsMaxId.isNotEmpty)
               'max_id': clipsMaxId,
           };
-          final clipsRes = await _dio.post<dynamic>(
+          Response<dynamic> clipsRes = await _dio.post<dynamic>(
             'https://www.instagram.com/api/v1/clips/user/',
             data: formData,
             options: Options(
               contentType: Headers.formUrlEncodedContentType,
-              headers: apiHeaders,
+              headers: reelsHeaders,
               validateStatus: (s) => s != null && s < 500,
             ),
           );
+          if (clipsRes.statusCode == 400 && pageSize == '30' && clipsMaxId == null) {
+            pageSize = '12';
+            continue;
+          }
+          if (clipsRes.statusCode == 429) {
+            await Future<void>.delayed(const Duration(milliseconds: 1600));
+            clipsRes = await _dio.post<dynamic>(
+              'https://www.instagram.com/api/v1/clips/user/',
+              data: formData,
+              options: Options(
+                contentType: Headers.formUrlEncodedContentType,
+                headers: reelsHeaders,
+                validateStatus: (s) => s != null && s < 500,
+              ),
+            );
+          }
           if (clipsRes.statusCode != 200) break;
           final cBody = clipsRes.data is String
               ? jsonDecode(clipsRes.data as String)
@@ -2267,15 +2392,13 @@ class DirectExtractors {
               .whereType<Map>()
               .map((entry) => entry['media'] is Map ? entry['media'] : entry)
               .toList(growable: false);
-          final before = feedAndReelItems.length;
-          appendFeedItemList(
-            parseInstagramFeedV1Items(
-              unwrapped,
-              fallbackAuthor: cleanUser,
-              headers: mediaHeaders,
-              forceReel: true,
-            ),
+          final parsedClips = parseInstagramFeedV1Items(
+            unwrapped,
+            fallbackAuthor: cleanUser,
+            headers: mediaHeaders,
+            forceReel: true,
           );
+          appendFeedItemList(parsedClips);
 
           final paging = cBody['paging_info'] as Map?;
           final more = paging?['more_available'] == true;
@@ -2283,8 +2406,7 @@ class DirectExtractors {
           if (!more ||
               nextMax == null ||
               nextMax.isEmpty ||
-              nextMax == clipsMaxId ||
-              feedAndReelItems.length == before) {
+              !seenCursors.add(nextMax)) {
             break;
           }
           clipsMaxId = nextMax;
@@ -2569,10 +2691,20 @@ class DirectExtractors {
       int videoCount = 0;
 
       final carousel = raw['carousel_media'] as List?;
+      final inlineVideoUrl = _bestIgVideoUrl(raw['video_versions']) ??
+          ((raw['video_url']?.toString().startsWith('http') ?? false)
+              ? raw['video_url'].toString()
+              : null);
+      final isVideoEntry =
+          forceReel || mediaType == 2 || productType == 'clips' || inlineVideoUrl != null;
+
       if (mediaType == 8 && carousel != null && carousel.isNotEmpty) {
         for (final slide in carousel) {
           if (slide is! Map) continue;
-          final sVid = _bestIgVideoUrl(slide['video_versions']);
+          final sVid = _bestIgVideoUrl(slide['video_versions']) ??
+              ((slide['video_url']?.toString().startsWith('http') ?? false)
+                  ? slide['video_url'].toString()
+                  : null);
           final sImg = _bestIgImageUrl(slide['image_versions2']);
           thumb ??= sImg;
           if (sVid != null) {
@@ -2583,12 +2715,13 @@ class DirectExtractors {
             photoCount++;
           }
         }
-      } else if (mediaType == 2 || _bestIgVideoUrl(raw['video_versions']) != null) {
-        final vUrl = _bestIgVideoUrl(raw['video_versions']);
-        if (vUrl != null) {
-          mediaUrls.add(vUrl);
-          videoCount++;
+      } else if (isVideoEntry) {
+        if (inlineVideoUrl != null) {
+          mediaUrls.add(inlineVideoUrl);
         }
+        // Always mark video/Reel as video even if video_versions wasn't inlined
+        // so it downloads as MP4 via post-level extraction instead of cover JPG!
+        videoCount++;
       } else {
         if (thumb != null) {
           mediaUrls.add(thumb);
@@ -2762,6 +2895,20 @@ class DirectExtractors {
       if (codeMatch == null) return null;
       final shortcode = codeMatch.group(1)!;
 
+      // Attempt 1 (FASTEST & MOST RELIABLE for Reels, Carousels & Posts when logged in):
+      // Convert shortcode -> numeric media_id & call authenticated /api/v1/media/{id}/info/
+      if (cookieHeader.isNotEmpty) {
+        final v1Info = await _tryInstagramMediaInfoV1(
+          canonical,
+          shortcode,
+          isReelUrl: isReelUrl,
+          cookieHeader: cookieHeader,
+        );
+        if (v1Info != null && v1Info.options.isNotEmpty) {
+          return v1Info;
+        }
+      }
+
       final gqlInfo = await _tryInstagramGraphQl(
         canonical,
         shortcode,
@@ -2786,6 +2933,159 @@ class DirectExtractors {
     }
   }
 
+  /// Decodes a standard Instagram shortcode (<= 11 chars) into its numeric `media_id`
+  /// for direct authenticated `/api/v1/media/{id}/info/` lookup.
+  static String? instagramShortcodeToMediaId(String shortcode) {
+    const alphabet =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    if (shortcode.isEmpty || shortcode.length > 11) return null;
+    var id = BigInt.zero;
+    for (int i = 0; i < shortcode.length; i++) {
+      final idx = alphabet.indexOf(shortcode[i]);
+      if (idx < 0) return null;
+      id = (id * BigInt.from(64)) + BigInt.from(idx);
+    }
+    return id.toString();
+  }
+
+  Future<MediaInfo?> _tryInstagramMediaInfoV1(
+    String canonicalUrl,
+    String shortcode, {
+    required bool isReelUrl,
+    required String cookieHeader,
+  }) async {
+    final mediaId = instagramShortcodeToMediaId(shortcode);
+    if (mediaId == null || cookieHeader.isEmpty) return null;
+    try {
+      String csrf = '';
+      final cm = RegExp(r'(?:^|;\s*)csrftoken=([^;]+)').firstMatch(cookieHeader);
+      if (cm != null) csrf = cm.group(1)!.trim();
+
+      final res = await _dio.get<dynamic>(
+        'https://www.instagram.com/api/v1/media/$mediaId/info/',
+        options: Options(
+          headers: {
+            'User-Agent': _desktopChromeUa,
+            'Accept': '*/*',
+            'Origin': 'https://www.instagram.com',
+            'Referer': canonicalUrl,
+            'Sec-Fetch-Dest': 'empty',
+            'Sec-Fetch-Mode': 'cors',
+            'Sec-Fetch-Site': 'same-origin',
+            'X-IG-App-ID': '936619743392459',
+            'X-ASBD-ID': '129477',
+            'X-IG-WWW-Claim': '0',
+            'X-Requested-With': 'XMLHttpRequest',
+            if (csrf.isNotEmpty) 'X-CSRFToken': csrf,
+            'Cookie': cookieHeader,
+          },
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      );
+      if (res.statusCode != 200) return null;
+      final body = res.data is String ? jsonDecode(res.data as String) : res.data;
+      if (body is! Map) return null;
+      final items = body['items'] as List?;
+      if (items == null || items.isEmpty || items.first is! Map) return null;
+
+      final parsedItems = parseInstagramFeedV1Items(
+        [items.first],
+        fallbackAuthor: 'Instagram',
+        headers: const {
+          'User-Agent': _desktopChromeUa,
+          'Referer': 'https://www.instagram.com/',
+        },
+        forceReel: isReelUrl,
+      );
+      if (parsedItems.isEmpty) return null;
+      final item = parsedItems.first;
+      final urls = item.galleryUrls;
+      if (urls.isEmpty) return null;
+
+      final options = <MediaFormatOption>[];
+      final selectable = <SelectableMediaItem>[];
+      final photoUrls = <String>[];
+      int vidIdx = 1;
+
+      for (int i = 0; i < urls.length; i++) {
+        final u = urls[i];
+        final isVid = u.toLowerCase().contains('.mp4') ||
+            u.toLowerCase().contains('/v/t50.') ||
+            (urls.length == 1 && item.kind == MediaKind.video);
+        if (isVid) {
+          options.add(
+            MediaFormatOption(
+              id: 'ig_v1_vid_$vidIdx',
+              label: urls.length > 1 ? 'Video #$vidIdx HD MP4' : 'Video HD MP4',
+              subtitle: isReelUrl ? 'MP4 • Instagram Reel' : 'MP4 • Instagram Direct',
+              extension: 'mp4',
+              kind: MediaKind.video,
+              engine: DownloadEngine.directHttp,
+              directUrl: u,
+              headers: item.headers,
+            ),
+          );
+          vidIdx++;
+        } else if (!isReelUrl) {
+          photoUrls.add(u);
+        }
+      }
+
+      if (photoUrls.isNotEmpty) {
+        for (int i = 0; i < photoUrls.length; i++) {
+          selectable.add(
+            SelectableMediaItem(
+              id: 'ig_v1_photo_$i',
+              title: photoUrls.length > 1 ? '${item.title} (${i + 1})' : item.title,
+              thumbnailUrl: photoUrls[i],
+              directUrl: photoUrls[i],
+              extension: 'jpg',
+              kind: MediaKind.image,
+              engine: DownloadEngine.directHttp,
+              headers: item.headers,
+              badgeLabel: 'Foto ${i + 1}',
+              author: item.author,
+            ),
+          );
+        }
+        options.add(
+          MediaFormatOption(
+            id: 'ig_v1_photos',
+            label: photoUrls.length > 1
+                ? 'Semua Foto (${photoUrls.length} slide)'
+                : 'Foto HD',
+            subtitle: 'JPG Resolusi Asli',
+            extension: 'jpg',
+            kind: MediaKind.image,
+            engine: DownloadEngine.directHttp,
+            directUrl: photoUrls.first,
+            galleryUrls: photoUrls,
+            headers: item.headers,
+          ),
+        );
+      }
+
+      if (options.isEmpty) return null;
+      final author = item.author ?? 'Instagram';
+      return MediaInfo(
+        originalUrl: canonicalUrl,
+        platform: MediaPlatform.instagram,
+        title: item.title,
+        author: author,
+        thumbnailUrl: item.thumbnailUrl,
+        thumbnailHeaders: item.headers,
+        extractorLabel: 'Instagram Media API',
+        options: options,
+        selectableItems: selectable,
+        creatorProfileUrl: author.isNotEmpty && author != 'Instagram'
+            ? 'https://www.instagram.com/$author/'
+            : null,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Extracts a single Instagram Sorotan / Highlight link directly via read-only
   /// `reels_media` GET (never calls `/seen/`!).
   Future<MediaInfo?> _extractInstagramSingleHighlight(
@@ -2801,17 +3101,21 @@ class DirectExtractors {
       final apiHeaders = <String, String>{
         'User-Agent': _desktopChromeUa,
         'Accept': '*/*',
+        'Origin': 'https://www.instagram.com',
+        'Referer': 'https://www.instagram.com/',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'same-origin',
         'X-IG-App-ID': '936619743392459',
         'X-ASBD-ID': '129477',
+        'X-IG-WWW-Claim': '0',
         'X-Requested-With': 'XMLHttpRequest',
-        'Referer': 'https://www.instagram.com/',
         if (csrf.isNotEmpty) 'X-CSRFToken': csrf,
         'Cookie': cookieHeader,
       };
-      final mediaHeaders = <String, String>{
+      const mediaHeaders = <String, String>{
         'User-Agent': _desktopChromeUa,
         'Referer': 'https://www.instagram.com/',
-        'Cookie': cookieHeader,
       };
 
       final hlParam = Uri.encodeQueryComponent('highlight:$highlightId');
@@ -2897,8 +3201,9 @@ class DirectExtractors {
     String cookieHeader = '',
   }) async {
     try {
+      final pathSeg = isReelUrl ? 'reel' : 'p';
       final pageRes = await _dio.get<String>(
-        'https://www.instagram.com/p/$shortcode/',
+        'https://www.instagram.com/$pathSeg/$shortcode/',
         options: Options(
           responseType: ResponseType.plain,
           headers: {
@@ -2916,8 +3221,12 @@ class DirectExtractors {
 
       final rawSetCookies = pageRes.headers['set-cookie'] ?? const <String>[];
       final cookiePairs = <String>[];
-      if (cookieHeader.isNotEmpty) cookiePairs.add(cookieHeader);
       String csrf = '';
+      if (cookieHeader.isNotEmpty) {
+        cookiePairs.add(cookieHeader);
+        final cm = RegExp(r'(?:^|;\s*)csrftoken=([^;]+)').firstMatch(cookieHeader);
+        if (cm != null) csrf = cm.group(1)!.trim();
+      }
       for (final sc in rawSetCookies) {
         final pair = sc.split(';').first.trim();
         if (pair.contains('=')) {
@@ -3128,8 +3437,12 @@ class DirectExtractors {
         }
       }
     } else {
-      final isVid = media['is_video'] == true || media['video_url'] != null;
-      if (isVid && media['video_url'] != null) {
+      final resolvedVideoUrl =
+          (media['video_url']?.toString().startsWith('http') ?? false)
+              ? media['video_url'].toString()
+              : _bestIgVideoUrl(media['video_versions']);
+      final isVid = media['is_video'] == true || resolvedVideoUrl != null;
+      if (isVid && resolvedVideoUrl != null) {
         final durSec = (media['video_duration'] as num?)?.round();
         options.add(
           MediaFormatOption(
@@ -3139,8 +3452,11 @@ class DirectExtractors {
             extension: 'mp4',
             kind: MediaKind.video,
             engine: DownloadEngine.directHttp,
-            directUrl: media['video_url'].toString(),
-            headers: const {'User-Agent': _desktopChromeUa},
+            directUrl: resolvedVideoUrl,
+            headers: const {
+              'User-Agent': _desktopChromeUa,
+              'Referer': 'https://www.instagram.com/',
+            },
           ),
         );
         return MediaInfo(

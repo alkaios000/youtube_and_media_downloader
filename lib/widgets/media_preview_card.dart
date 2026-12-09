@@ -43,6 +43,7 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
   final Set<String> _selectedIds = {};
   final Set<String> _unmarkSelectedIds = {};
   final TextEditingController _profileSearchController = TextEditingController();
+  final ScrollController _gridScrollController = ScrollController();
   String _profileSearch = '';
   bool _bulkAudioOnly = false;
   bool _isUnmarkMode = false;
@@ -50,6 +51,7 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
   @override
   void dispose() {
     _profileSearchController.dispose();
+    _gridScrollController.dispose();
     super.dispose();
   }
 
@@ -90,6 +92,9 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
     _selectedIds.clear();
     _unmarkSelectedIds.clear();
     _profileSearchController.clear();
+    if (_gridScrollController.hasClients) {
+      _gridScrollController.jumpTo(0);
+    }
     _profileSearch = '';
     _isUnmarkMode = false;
     _bulkAudioOnly = false;
@@ -939,15 +944,11 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
               AspectRatio(
                 aspectRatio: 16 / 9,
                 child: info.thumbnailUrl != null && info.thumbnailUrl!.isNotEmpty
-                    ? Image.network(
-                        info.thumbnailUrl!,
-                        headers: info.thumbnailHeaders.isEmpty
-                            ? null
-                            : info.thumbnailHeaders,
+                    ? _ResilientNetworkThumb(
+                        url: info.thumbnailUrl!,
+                        headers: info.thumbnailHeaders,
                         cacheWidth: 720,
-                        filterQuality: FilterQuality.low,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => _ThumbnailFallback(
+                        fallback: _ThumbnailFallback(
                           platformColor: theme.colorScheme.primary,
                         ),
                       )
@@ -1187,6 +1188,153 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
     );
   }
 
+  void _openItemQuickPreview(
+    BuildContext context,
+    SelectableMediaItem item,
+  ) {
+    final isLocked = _isItemLocked(item);
+    final isSelected = _selectedIds.contains(item.id) && !isLocked;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final theme = Theme.of(ctx);
+        return Dialog(
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(ctx).height * 0.55,
+                ),
+                child: AspectRatio(
+                  aspectRatio: 4 / 5,
+                  child: item.thumbnailUrl != null &&
+                          item.thumbnailUrl!.isNotEmpty
+                      ? _ResilientNetworkThumb(
+                          url: item.thumbnailUrl!,
+                          headers: item.headers,
+                          cacheWidth: 960,
+                          fit: BoxFit.contain,
+                          fallback: Container(
+                            color: theme.colorScheme.surfaceContainerHighest,
+                            child: Icon(
+                              item.kind == MediaKind.image
+                                  ? Icons.image_outlined
+                                  : Icons.videocam_outlined,
+                              size: 48,
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        )
+                      : Container(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          child: Icon(
+                            item.kind == MediaKind.image
+                                ? Icons.image_outlined
+                                : Icons.videocam_outlined,
+                            size: 48,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        if (item.badgeLabel.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primary
+                                  .withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              item.badgeLabel,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w800,
+                                color: theme.colorScheme.primary,
+                              ),
+                            ),
+                          ),
+                        if (item.author != null &&
+                            item.author!.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '@${item.author}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      item.title,
+                      maxLines: 4,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                        height: 1.3,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx),
+                          child: const Text('Tutup'),
+                        ),
+                        if (!isLocked && !_isUnmarkMode) ...[
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: () {
+                              setState(() {
+                                if (isSelected) {
+                                  _selectedIds.remove(item.id);
+                                } else {
+                                  _selectedIds.add(item.id);
+                                }
+                              });
+                              Navigator.pop(ctx);
+                            },
+                            child: Text(
+                              isSelected ? 'Batal Pilih' : 'Pilih Unduh',
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildAdaptiveSelectableGrid(
     BuildContext context, {
     required List<SelectableMediaItem> items,
@@ -1196,6 +1344,8 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
     final maxHeight = MediaQuery.sizeOf(context).height * 0.52;
 
     final grid = GridView.builder(
+      controller: isLarge ? _gridScrollController : null,
+      primary: false,
       shrinkWrap: !isLarge,
       physics: isLarge
           ? const AlwaysScrollableScrollPhysics()
@@ -1224,6 +1374,7 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
           onUnmark: !_isUnmarkMode && isDone && widget.onUnmarkKey != null
               ? () => _unmarkSingleItem(context, item)
               : null,
+          onLongPress: () => _openItemQuickPreview(context, item),
           onTap: () {
             if (_isUnmarkMode) {
               if (!isDone) return;
@@ -1262,6 +1413,7 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
         SizedBox(
           height: maxHeight.clamp(280.0, 460.0),
           child: Scrollbar(
+            controller: _gridScrollController,
             thumbVisibility: true,
             child: grid,
           ),
@@ -1270,7 +1422,7 @@ class _MediaPreviewCardState extends State<MediaPreviewCard> {
         Text(
           _isUnmarkMode
               ? 'Ketuk item bertanda hijau untuk dipilih hapus penandaannya'
-              : 'Geser kotak di atas untuk melihat seluruh ${items.length} media • Ketuk badge hijau untuk hapus tanda',
+              : 'Geser kotak untuk melihat seluruh ${items.length} media • Tahan lama untuk pratinjau',
           textAlign: TextAlign.center,
           style: Theme.of(context).textTheme.labelSmall?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -1470,6 +1622,7 @@ class _SelectableGridTile extends StatelessWidget {
   final bool unmarkMode;
   final bool pickedForUnmark;
   final VoidCallback? onUnmark;
+  final VoidCallback? onLongPress;
   final VoidCallback onTap;
 
   const _SelectableGridTile({
@@ -1480,6 +1633,7 @@ class _SelectableGridTile extends StatelessWidget {
     required this.unmarkMode,
     required this.pickedForUnmark,
     this.onUnmark,
+    this.onLongPress,
     required this.onTap,
   });
 
@@ -1514,6 +1668,7 @@ class _SelectableGridTile extends StatelessWidget {
 
     return GestureDetector(
       onTap: onTap,
+      onLongPress: onLongPress,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 140),
         decoration: BoxDecoration(
@@ -1525,13 +1680,11 @@ class _SelectableGridTile extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             if (item.thumbnailUrl != null && item.thumbnailUrl!.isNotEmpty)
-              Image.network(
-                item.thumbnailUrl!,
-                headers: item.headers.isEmpty ? null : item.headers,
+              _ResilientNetworkThumb(
+                url: item.thumbnailUrl!,
+                headers: item.headers,
                 cacheWidth: 260,
-                filterQuality: FilterQuality.low,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _gridPlaceholder(theme),
+                fallback: _gridPlaceholder(theme),
               )
             else
               _gridPlaceholder(theme),
@@ -1732,6 +1885,103 @@ class _ThumbnailFallback extends StatelessWidget {
       child: const Center(
         child: Icon(Icons.movie_filter_rounded, size: 48, color: Colors.white70),
       ),
+    );
+  }
+}
+
+/// Sanitizes HTTP headers before passing to Flutter's `Image.network` so
+/// non-ASCII/control cookie bytes never throw `FormatException`, and strips
+/// unnecessary session `Cookie` headers on public CDN thumbnail hosts.
+Map<String, String>? sanitizeThumbnailHeaders(
+  String url,
+  Map<String, String> rawHeaders,
+) {
+  final lowerUrl = url.toLowerCase();
+  final isPublicCdn = lowerUrl.contains('cdninstagram.com') ||
+      lowerUrl.contains('fbcdn.net') ||
+      lowerUrl.contains('twimg.com') ||
+      lowerUrl.contains('tiktokcdn.com') ||
+      lowerUrl.contains('douyinpic.com') ||
+      lowerUrl.contains('byteimg.com') ||
+      lowerUrl.contains('ytimg.com');
+
+  final out = <String, String>{};
+  rawHeaders.forEach((rawKey, rawVal) {
+    final k = rawKey.trim();
+    if (k.isEmpty) return;
+    if (isPublicCdn && k.toLowerCase() == 'cookie') return;
+    // Dart HttpClient rejects control chars & non-ASCII chars (> 0x7E) in headers.
+    final cleanVal = rawVal.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
+    if (cleanVal.isNotEmpty) {
+      out[k] = cleanVal;
+    }
+  });
+
+  if (lowerUrl.contains('pximg.net') &&
+      !out.keys.any((k) => k.toLowerCase() == 'referer')) {
+    out['Referer'] = 'https://www.pixiv.net/';
+  } else if ((lowerUrl.contains('douyinpic.com') ||
+          lowerUrl.contains('byteimg.com')) &&
+      !out.keys.any((k) => k.toLowerCase() == 'referer')) {
+    out['Referer'] = 'https://www.douyin.com/';
+  }
+  return out.isEmpty ? null : out;
+}
+
+/// Loads network thumbnails with sanitized headers and automatically retries
+/// once without custom headers if the CDN rejects custom headers.
+class _ResilientNetworkThumb extends StatefulWidget {
+  final String url;
+  final Map<String, String> headers;
+  final int cacheWidth;
+  final BoxFit fit;
+  final Widget fallback;
+
+  const _ResilientNetworkThumb({
+    required this.url,
+    required this.headers,
+    required this.cacheWidth,
+    required this.fallback,
+    this.fit = BoxFit.cover,
+  });
+
+  @override
+  State<_ResilientNetworkThumb> createState() => _ResilientNetworkThumbState();
+}
+
+class _ResilientNetworkThumbState extends State<_ResilientNetworkThumb> {
+  bool _dropHeadersRetry = false;
+
+  @override
+  void didUpdateWidget(covariant _ResilientNetworkThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _dropHeadersRetry = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sanitized = _dropHeadersRetry
+        ? null
+        : sanitizeThumbnailHeaders(widget.url, widget.headers);
+
+    return Image.network(
+      widget.url,
+      headers: sanitized,
+      cacheWidth: widget.cacheWidth,
+      filterQuality: FilterQuality.low,
+      fit: widget.fit,
+      errorBuilder: (context, error, stackTrace) {
+        if (!_dropHeadersRetry && sanitized != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && !_dropHeadersRetry) {
+              setState(() => _dropHeadersRetry = true);
+            }
+          });
+        }
+        return widget.fallback;
+      },
     );
   }
 }

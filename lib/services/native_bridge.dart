@@ -452,6 +452,7 @@ class NativeBridge {
       'facebook': result?['facebook'] as bool? ?? false,
       'pixiv': result?['pixiv'] as bool? ?? false,
       'tiktok': result?['tiktok'] as bool? ?? false,
+      'x': result?['x'] as bool? ?? false,
     };
   }
 

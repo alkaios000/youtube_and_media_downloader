@@ -1363,6 +1363,30 @@ class DownloadManager extends ChangeNotifier {
     try {
       final saved = await _bridge.openBrowserLogin(platform);
       await refreshBrowserSessions();
+      if (saved) {
+        switch (platform.toLowerCase()) {
+          case 'instagram':
+            _instagramLoggedIn = true;
+            break;
+          case 'douyin':
+            _douyinLoggedIn = true;
+            break;
+          case 'facebook':
+            _facebookLoggedIn = true;
+            break;
+          case 'pixiv':
+            _pixivLoggedIn = true;
+            break;
+          case 'tiktok':
+            _tiktokLoggedIn = true;
+            break;
+          case 'x':
+          case 'twitter':
+            _xLoggedIn = true;
+            break;
+        }
+        _notifyImmediate();
+      }
       return saved;
     } catch (_) {
       return false;
@@ -1866,7 +1890,10 @@ class DownloadManager extends ChangeNotifier {
               : const <String>[]);
       final isSocialPostResolve = !isAudio &&
           (collectionInfo.platform == MediaPlatform.instagram ||
-              collectionInfo.platform == MediaPlatform.x) &&
+              collectionInfo.platform == MediaPlatform.x ||
+              collectionInfo.platform == MediaPlatform.douyin ||
+              (collectionInfo.platform == MediaPlatform.tiktok &&
+                  sel.kind == MediaKind.image)) &&
           sel.sourcePostUrl != null &&
           sel.sourcePostUrl!.startsWith('http');
       final isDirect = !isAudio &&
@@ -2057,6 +2084,24 @@ class DownloadManager extends ChangeNotifier {
               extraMarkerKeys: [sel.markerKey],
               acquireAlbumSlot: false,
             );
+            // If a pre-extracted signed CDN URL expired/403'd during a long bulk
+            // queue (Instagram/X/Douyin/TikTok), re-extract fresh URLs automatically!
+            final afterDirect = findItemById(taskId);
+            if (!_isTaskStopped(taskId) &&
+                afterDirect?.status == DownloadStatus.failed &&
+                sel.sourcePostUrl != null &&
+                sel.sourcePostUrl!.startsWith('http') &&
+                (collectionInfo.platform == MediaPlatform.instagram ||
+                    collectionInfo.platform == MediaPlatform.x ||
+                    collectionInfo.platform == MediaPlatform.douyin ||
+                    collectionInfo.platform == MediaPlatform.tiktok)) {
+              await _executeSocialPostBulkTask(
+                taskId: taskId,
+                info: singleInfo,
+                postUrl: sel.sourcePostUrl!,
+                extraMarkerKeys: [sel.markerKey],
+              );
+            }
             await _applyRateLimitDelay(taskId);
           } else if (sel.sourcePostUrl != null &&
               sel.sourcePostUrl!.startsWith('http')) {
@@ -2105,6 +2150,11 @@ class DownloadManager extends ChangeNotifier {
           postUrl,
           cookieHeader: igCookie,
         );
+      } else if (info.platform == MediaPlatform.douyin) {
+        resolved = await _extractor.directExtractors.extractDouyin(postUrl);
+      } else if (info.platform == MediaPlatform.tiktok) {
+        resolved =
+            await _extractor.directExtractors.extractTikTokFallback(postUrl);
       }
 
       if (_isTaskStopped(taskId)) return;

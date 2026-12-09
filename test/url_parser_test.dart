@@ -954,6 +954,59 @@ void main() {
         reelsTabItems.single.sourcePostUrl,
         'https://www.instagram.com/reel/ONLYREEL88/',
       );
+
+      // 6) Reel WITHOUT inline video_versions MUST still be classified as video/mp4 (NEVER broken .jpg!)
+      final deferredReel = DirectExtractors.parseInstagramFeedV1Items(
+        [
+          {
+            'code': 'DEFERRED99',
+            'media_type': 2,
+            'product_type': 'clips',
+            'user': {'username': 'art_creator'},
+            'image_versions2': {
+              'candidates': [
+                {'url': 'https://cdn.ig/cover_only.jpg', 'width': 720, 'height': 1280},
+              ],
+            },
+          },
+        ],
+        fallbackAuthor: 'art_creator',
+      );
+      expect(deferredReel.single.kind, MediaKind.video);
+      expect(deferredReel.single.extension, 'mp4');
+      expect(deferredReel.single.badgeLabel, 'Reel');
+      expect(deferredReel.single.directUrl, isNull);
+      expect(
+        deferredReel.single.sourcePostUrl,
+        'https://www.instagram.com/reel/DEFERRED99/',
+      );
+
+      // 7) Instagram shortcode -> numeric media_id conversion (for direct /api/v1/media/{id}/info/)
+      expect(DirectExtractors.instagramShortcodeToMediaId('B'), '1');
+      expect(DirectExtractors.instagramShortcodeToMediaId('BA'), '64');
+      expect(
+        DirectExtractors.instagramShortcodeToMediaId('C8AbCdEf123'),
+        isNotNull,
+      );
+      expect(
+        DirectExtractors.instagramShortcodeToMediaId('TOO_LONG_PRIVATE_CODE_12345'),
+        isNull,
+      );
+
+      // 8) Douyin profile URLs (/user/, /share/user/, ?sec_uid=) detected as Bulk Profile
+      final dyUser = UrlParser.inspect(
+        'https://www.douyin.com/user/MS4wLjABAAAA123456',
+      );
+      expect(dyUser?.platform, MediaPlatform.douyin);
+      expect(dyUser?.kind, LinkKind.profile);
+      expect(dyUser?.usernameHint, 'MS4wLjABAAAA123456');
+
+      final dyShareUser = UrlParser.inspect(
+        'https://www.iesdouyin.com/share/user/MS4wLjABAAAA999?sec_uid=MS4wLjABAAAA999',
+      );
+      expect(dyShareUser?.platform, MediaPlatform.douyin);
+      expect(dyShareUser?.kind, LinkKind.profile);
+      expect(dyShareUser?.usernameHint, 'MS4wLjABAAAA999');
     });
   });
 }

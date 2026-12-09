@@ -28,10 +28,18 @@ class MediaExtractorService {
       );
     }
 
-    // Resolve TikTok short links (vt.tiktok.com / vm.tiktok.com / tiktok.com/t/) first
-    // so shared TikTok profile links are detected accurately as Bulk Profile!
+    // Resolve TikTok & Douyin short links (vt.tiktok.com / v.douyin.com / share/user/)
+    // first so shared profile links are detected accurately as Bulk Profile!
     if (detection.platform == MediaPlatform.tiktok) {
       final resolved = await _direct.resolveTikTokUrl(detection.cleanUrl);
+      if (resolved != detection.cleanUrl) {
+        final reinspected = UrlParser.inspect(resolved);
+        if (reinspected != null) {
+          detection = reinspected;
+        }
+      }
+    } else if (detection.platform == MediaPlatform.douyin) {
+      final resolved = await _direct.resolveDouyinUrl(detection.cleanUrl);
       if (resolved != detection.cleanUrl) {
         final reinspected = UrlParser.inspect(resolved);
         if (reinspected != null) {
@@ -127,22 +135,41 @@ class MediaExtractorService {
         );
       }
 
-      // Attempt A: yt-dlp (returns real MP4 video+audio for Reels when accessible / logged in)
+      final igCookie = await _safeCookieHeader('https://www.instagram.com/');
+
+      // Attempt A (when logged in): Direct Media v1 API + GraphQL (10x faster than yt-dlp
+      // and reliably extracts Reels MP4 + Carousels + Posts!)
+      if (igCookie.contains('sessionid=')) {
+        final directIgFirst = await _direct.extractInstagramDirect(
+          canonicalUrl,
+          cookieHeader: igCookie,
+        );
+        if (directIgFirst != null && directIgFirst.options.isNotEmpty) {
+          final hasVideo =
+              directIgFirst.options.any((o) => o.kind == MediaKind.video);
+          if (!isReelUrl || hasVideo) {
+            return directIgFirst;
+          }
+        }
+      }
+
+      // Attempt B: yt-dlp (returns real MP4 video+audio for Reels when accessible / logged in)
       try {
         final ytInfo = await _extractWithYtDlp(canonicalUrl, platform, cookiesPath);
         if (ytInfo.options.isNotEmpty) return ytInfo;
       } catch (_) {}
 
-      // Attempt B: Direct GraphQL + Embed (with synced WebView IG cookies! Strictly rejects cover-only photo for Reels!)
-      final igCookie = await _safeCookieHeader('https://www.instagram.com/');
-      final directIg = await _direct.extractInstagramDirect(
-        canonicalUrl,
-        cookieHeader: igCookie,
-      );
-      if (directIg != null && directIg.options.isNotEmpty) {
-        final hasVideo = directIg.options.any((o) => o.kind == MediaKind.video);
-        if (!isReelUrl || hasVideo) {
-          return directIg;
+      // Attempt C: Direct GraphQL + Embed (anonymous / fallback; strictly rejects cover-only photo for Reels!)
+      if (!igCookie.contains('sessionid=')) {
+        final directIg = await _direct.extractInstagramDirect(
+          canonicalUrl,
+          cookieHeader: igCookie,
+        );
+        if (directIg != null && directIg.options.isNotEmpty) {
+          final hasVideo = directIg.options.any((o) => o.kind == MediaKind.video);
+          if (!isReelUrl || hasVideo) {
+            return directIg;
+          }
         }
       }
 
@@ -244,9 +271,9 @@ class MediaExtractorService {
     final cleanUrl = detection.cleanUrl;
     final platform = detection.platform;
 
-    // 1. Instagram Profile: ALWAYS use full profile extractors FIRST (photos +
-    //    multi-slide carousels + Reels!). Do NOT run yt-dlp first because yt-dlp
-    //    skips ALL photo/carousel posts and returns Reels only!
+    // 1. Instagram Profile: ALWAYS use full profile extractors FIRST (Sorotan +
+    //    photos + multi-slide carousels + Reels!). If the Reels API returned 0
+    //    Reels, automatically supplement from WebView `/reels/` tab and merge!
     if (platform == MediaPlatform.instagram) {
       final handle = detection.usernameHint?.replaceFirst('@', '').trim() ?? '';
       if (handle.isNotEmpty) {
@@ -257,11 +284,40 @@ class MediaExtractorService {
           cookieHeader: igCookie,
         );
         if (directProfile != null && directProfile.selectableItems.isNotEmpty) {
+          final hasReels = directProfile.selectableItems.any(
+            (e) =>
+                e.badgeLabel.toLowerCase().startsWith('reel') ||
+                (e.sourcePostUrl?.toLowerCase().contains('/reel/') ?? false),
+          );
+          if (!hasReels) {
+            try {
+              final reelsSniff = await bridge.sniffProfileItems(
+                url: 'https://www.instagram.com/$handle/reels/',
+                platform: 'instagram',
+                timeoutMs: 32000,
+              );
+              final reelsProfile = _buildProfileFromSniff(
+                originalUrl: 'https://www.instagram.com/$handle/reels/',
+                platform: MediaPlatform.instagram,
+                sniffed: reelsSniff,
+                usernameHint: handle,
+              );
+              if (reelsProfile != null &&
+                  reelsProfile.selectableItems.isNotEmpty) {
+                return _mergeInstagramProfileResults(
+                  directProfile,
+                  reelsProfile.selectableItems,
+                  handle,
+                );
+              }
+            } catch (_) {}
+          }
           return directProfile;
         }
       }
 
       var igLoginRequired = false;
+      MediaInfo? mainSniffProfile;
       try {
         final sniffed = await bridge.sniffProfileItems(
           url: cleanUrl,
@@ -269,16 +325,47 @@ class MediaExtractorService {
           timeoutMs: 42000,
         );
         igLoginRequired = sniffed.loginRequired;
-        final fromSniff = _buildProfileFromSniff(
+        mainSniffProfile = _buildProfileFromSniff(
           originalUrl: cleanUrl,
           platform: MediaPlatform.instagram,
           sniffed: sniffed,
           usernameHint: detection.usernameHint,
         );
-        if (fromSniff != null && fromSniff.selectableItems.isNotEmpty) {
-          return fromSniff;
-        }
       } catch (_) {}
+
+      if (handle.isNotEmpty && !igLoginRequired) {
+        try {
+          final reelsSniff = await bridge.sniffProfileItems(
+            url: 'https://www.instagram.com/$handle/reels/',
+            platform: 'instagram',
+            timeoutMs: 32000,
+          );
+          final reelsProfile = _buildProfileFromSniff(
+            originalUrl: 'https://www.instagram.com/$handle/reels/',
+            platform: MediaPlatform.instagram,
+            sniffed: reelsSniff,
+            usernameHint: handle,
+          );
+          if (mainSniffProfile != null &&
+              reelsProfile != null &&
+              reelsProfile.selectableItems.isNotEmpty) {
+            return _mergeInstagramProfileResults(
+              mainSniffProfile,
+              reelsProfile.selectableItems,
+              handle,
+            );
+          } else if (mainSniffProfile == null &&
+              reelsProfile != null &&
+              reelsProfile.selectableItems.isNotEmpty) {
+            return reelsProfile;
+          }
+        } catch (_) {}
+      }
+
+      if (mainSniffProfile != null &&
+          mainSniffProfile.selectableItems.isNotEmpty) {
+        return mainSniffProfile;
+      }
 
       // Last resort only if both full-profile paths yielded nothing
       try {
@@ -299,8 +386,54 @@ class MediaExtractorService {
 
       throw Exception(
         igLoginRequired
-            ? 'Instagram memerlukan login untuk memuat seluruh postingan foto, carousel & Reel profil ini. Tekan "Login Browser Instagram" sekali saja, lalu ulangi.'
+            ? 'Instagram memerlukan login untuk memuat seluruh postingan foto, carousel, Reel & Sorotan profil ini. Tekan "Login Browser Instagram" sekali saja, lalu ulangi.'
             : 'Gagal memuat postingan profil Instagram. Pastikan akun publik atau tekan "Login Browser Instagram" sekali saja, lalu ulangi.',
+      );
+    }
+
+    // 2. Douyin Profile: ALWAYS use Chromium WebView Profile Scraper FIRST
+    //    (intercepts /aweme/v1/web/aweme/post/ -> ALL mixed videos without
+    //    watermark AND multi-photo notes with ZERO limit!).
+    if (platform == MediaPlatform.douyin) {
+      var dyLoginRequired = false;
+      try {
+        final sniffed = await bridge.sniffProfileItems(
+          url: cleanUrl,
+          platform: 'douyin',
+          timeoutMs: 42000,
+        );
+        dyLoginRequired = sniffed.loginRequired;
+        final fromSniff = _buildProfileFromSniff(
+          originalUrl: cleanUrl,
+          platform: MediaPlatform.douyin,
+          sniffed: sniffed,
+          usernameHint: detection.usernameHint,
+        );
+        if (fromSniff != null && fromSniff.selectableItems.isNotEmpty) {
+          return fromSniff;
+        }
+      } catch (_) {}
+
+      try {
+        final rawJson = await bridge.extractProfileItems(
+          url: cleanUrl,
+          cookiesPath: cookiesPath,
+        );
+        final parsed = parseYtDlpFlatPlaylistJson(
+          rawJson,
+          cleanUrl,
+          platform,
+          usernameHint: detection.usernameHint,
+        );
+        if (parsed != null && parsed.selectableItems.isNotEmpty) {
+          return parsed;
+        }
+      } catch (_) {}
+
+      throw Exception(
+        dyLoginRequired
+            ? 'Douyin meminta login untuk memuat daftar video & foto profil ini. Tekan "Login Browser Douyin" sekali saja, lalu ulangi.'
+            : 'Gagal memuat daftar video & foto profil Douyin. Tekan "Login Browser Douyin" sekali saja lalu ulangi (pastikan profil bersifat publik).',
       );
     }
 
@@ -421,13 +554,19 @@ class MediaExtractorService {
             : (usernameHint ?? platform.label))
         .replaceFirst('@', '')
         .trim();
+    // Keep headers clean & ASCII-safe (NO raw session Cookie header on public CDN
+    // image/video URLs — avoids Dart HttpClient FormatException & CDN 400 errors!).
+    final cleanUa = sniffed.userAgent.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
     final sharedHeaders = <String, String>{
-      if (sniffed.userAgent.isNotEmpty) 'User-Agent': sniffed.userAgent,
-      if (sniffed.cookies.isNotEmpty) 'Cookie': sniffed.cookies,
+      if (cleanUa.isNotEmpty) 'User-Agent': cleanUa,
       if (platform == MediaPlatform.instagram)
         'Referer': 'https://www.instagram.com/'
       else if (platform == MediaPlatform.x)
-        'Referer': 'https://x.com/',
+        'Referer': 'https://x.com/'
+      else if (platform == MediaPlatform.douyin)
+        'Referer': 'https://www.douyin.com/'
+      else if (platform == MediaPlatform.tiktok)
+        'Referer': 'https://www.tiktok.com/',
     };
 
     final items = <SelectableMediaItem>[];
@@ -480,6 +619,62 @@ class MediaExtractorService {
       selectableItems: items,
       isBulkProfile: true,
       creatorProfileUrl: profileUrl,
+    );
+  }
+
+  MediaInfo _mergeInstagramProfileResults(
+    MediaInfo base,
+    List<SelectableMediaItem> extraItems,
+    String handle,
+  ) {
+    final merged = List<SelectableMediaItem>.from(base.selectableItems);
+    final idxByKey = <String, int>{};
+    for (int i = 0; i < merged.length; i++) {
+      idxByKey[merged[i].markerKey] = i;
+    }
+    for (final it in extraItems) {
+      final key = it.markerKey;
+      final existingIdx = idxByKey[key];
+      if (existingIdx == null) {
+        idxByKey[key] = merged.length;
+        merged.add(it);
+      } else {
+        final prev = merged[existingIdx];
+        final betterMedia = it.galleryUrls.length > prev.galleryUrls.length ||
+            (prev.directUrl == null && it.directUrl != null);
+        if (betterMedia) {
+          merged[existingIdx] = it;
+        }
+      }
+    }
+
+    final hlCount =
+        merged.where((e) => e.badgeLabel.toLowerCase().startsWith('sorotan')).length;
+    final reelCount =
+        merged.where((e) => e.badgeLabel.toLowerCase().startsWith('reel')).length;
+    final postCount = merged.length - hlCount - reelCount;
+    final parts = <String>[
+      if (hlCount > 0) '$hlCount Sorotan',
+      if (postCount > 0) '$postCount Post',
+      if (reelCount > 0) '$reelCount Reel',
+    ];
+    final suffix = parts.isNotEmpty
+        ? ' (${parts.join(', ')})'
+        : ' (${merged.length} media)';
+
+    return MediaInfo(
+      originalUrl: base.originalUrl,
+      platform: MediaPlatform.instagram,
+      title: 'Profil Instagram @$handle$suffix',
+      author: base.author,
+      thumbnailUrl: base.thumbnailUrl ??
+          merged.map((e) => e.thumbnailUrl).whereType<String>().firstOrNull,
+      thumbnailHeaders: base.thumbnailHeaders,
+      extractorLabel: base.extractorLabel,
+      options: base.options,
+      selectableItems: merged,
+      isBulkProfile: true,
+      creatorProfileUrl: base.creatorProfileUrl,
     );
   }
 
