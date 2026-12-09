@@ -1836,9 +1836,12 @@ Future<void> _doBrowserLogin(
 ) async {
   final ok = await manager.openBrowserLogin(key);
   if (!context.mounted) return;
+  final notDetectedMsg = key == 'x'
+      ? 'Sesi X belum terdeteksi — pastikan sudah masuk ke beranda X (disarankan pakai Email/Username & Password).'
+      : 'Sesi $label belum terdeteksi — pastikan login selesai lalu simpan.';
   showTopToast(
     context,
-    ok ? 'Sesi $label tersimpan!' : 'Sesi $label ditutup.',
+    ok ? 'Sesi $label tersimpan!' : notDetectedMsg,
     icon: ok ? Icons.verified_user_rounded : Icons.info_outline_rounded,
   );
 }

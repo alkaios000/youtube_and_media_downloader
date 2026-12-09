@@ -9,8 +9,10 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -435,6 +437,9 @@ class WebViewMediaSniffer(private val context: Context) {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
                 cm.setAcceptThirdPartyCookies(webView, true)
+                if (platLower == "x") {
+                    syncXDomainCookies()
+                }
 
                 webView.settings.apply {
                     javaScriptEnabled = true
@@ -1222,15 +1227,17 @@ class WebViewMediaSniffer(private val context: Context) {
         onDone: (Map<String, Any?>) -> Unit,
     ) {
         mainHandler.post {
-            val targetUrl = when (platform.lowercase()) {
+            val platLower = platform.lowercase()
+            val isX = platLower == "x" || platLower == "twitter"
+            val targetUrl = when (platLower) {
                 "douyin" -> "https://www.douyin.com/"
                 "tiktok" -> "https://www.tiktok.com/login"
                 "facebook" -> "https://m.facebook.com/login/"
                 "pixiv" -> "https://accounts.pixiv.net/login"
-                "x", "twitter" -> "https://x.com/i/flow/login"
+                "x", "twitter" -> "https://x.com/login"
                 else -> "https://www.instagram.com/accounts/login/"
             }
-            val label = when (platform.lowercase()) {
+            val label = when (platLower) {
                 "douyin" -> "Login Douyin"
                 "tiktok" -> "Login TikTok"
                 "facebook" -> "Login Facebook"
@@ -1239,30 +1246,37 @@ class WebViewMediaSniffer(private val context: Context) {
                 else -> "Login Instagram"
             }
 
+            val completed = AtomicBoolean(false)
             val dialog = Dialog(activity, android.R.style.Theme_DeviceDefault_NoActionBar_Fullscreen)
             val webView = WebView(activity)
+            val webContainer = FrameLayout(activity)
+            var activePopupOverlay: ViewGroup? = null
+            var activePopupWebView: WebView? = null
+            var blankRecoveryCount = 0
 
             val cookieManager = CookieManager.getInstance()
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(webView, true)
 
-            webView.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                userAgentString = MOBILE_ANDROID_UA
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            }
-            webView.webChromeClient = WebChromeClient()
-            webView.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): Boolean {
-                    val u = request?.url?.toString() ?: return false
-                    return !u.startsWith("http://") && !u.startsWith("https://")
+            fun applyLoginWebSettings(wv: WebView) {
+                wv.setBackgroundColor(Color.parseColor("#090D16"))
+                wv.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    loadsImagesAutomatically = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    javaScriptCanOpenWindowsAutomatically = true
+                    setSupportMultipleWindows(true)
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    userAgentString = MOBILE_ANDROID_UA
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 }
+                cookieManager.setAcceptThirdPartyCookies(wv, true)
             }
+
+            applyLoginWebSettings(webView)
 
             val root = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1272,52 +1286,102 @@ class WebViewMediaSniffer(private val context: Context) {
             val topBar = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(32, 28, 24, 24)
+                setPadding(28, 24, 20, 20)
                 setBackgroundColor(Color.parseColor("#111827"))
             }
 
-            val titleView = TextView(activity).apply {
-                text = "$label (Opsional)"
-                setTextColor(Color.WHITE)
-                textSize = 16f
+            val titleCol = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val titleView = TextView(activity).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                textSize = 15.5f
+            }
+
+            val statusView = TextView(activity).apply {
+                text = if (isX) {
+                    "Disarankan login pakai Email/Username & Password X"
+                } else {
+                    "Masuk ke akun lalu ketuk Selesai & Simpan"
+                }
+                setTextColor(Color.parseColor("#94A3B8"))
+                textSize = 11.5f
+            }
+            titleCol.addView(titleView)
+            titleCol.addView(statusView)
+
+            val reloadBtn = Button(activity).apply {
+                text = "Muat Ulang"
+                setTextColor(Color.parseColor("#E2E8F0"))
+                setBackgroundColor(Color.parseColor("#1E293B"))
+                textSize = 12f
+                setPadding(20, 12, 20, 12)
             }
 
             val doneBtn = Button(activity).apply {
                 text = "Selesai & Simpan"
                 setTextColor(Color.WHITE)
                 setBackgroundColor(Color.parseColor("#0284C7"))
-                setOnClickListener {
-                    runCatching { CookieManager.getInstance().flush() }
-                    val cookieFile = exportAllCookiesToNetscapeFile()
-                    val hasCookies = hasPlatformCookies(platform)
+                textSize = 12.5f
+                setPadding(24, 12, 24, 12)
+            }
+
+            fun closePopupOverlay() {
+                activePopupWebView?.let { pwv ->
                     runCatching {
-                        webView.stopLoading()
-                        webView.destroy()
+                        pwv.stopLoading()
+                        pwv.webViewClient = WebViewClient()
+                        pwv.webChromeClient = null
+                        pwv.destroy()
                     }
-                    dialog.dismiss()
-                    onDone(
-                        mapOf(
-                            "saved" to hasCookies,
-                            "cookiesPath" to (cookieFile?.absolutePath ?: ""),
-                        ),
-                    )
+                }
+                activePopupOverlay?.let { overlay ->
+                    runCatching { webContainer.removeView(overlay) }
+                }
+                activePopupWebView = null
+                activePopupOverlay = null
+            }
+
+            fun updateSessionUi(): Boolean {
+                runCatching { cookieManager.flush() }
+                if (isX) syncXDomainCookies()
+                val loggedIn = hasPlatformCookies(platform)
+                if (loggedIn) {
+                    statusView.text = "Sesi terdeteksi — ketuk Simpan Sesi"
+                    statusView.setTextColor(Color.parseColor("#4ADE80"))
+                    doneBtn.text = "Simpan Sesi"
+                    doneBtn.setBackgroundColor(Color.parseColor("#16A34A"))
+                }
+                return loggedIn
+            }
+
+            val sessionPoller = object : Runnable {
+                override fun run() {
+                    if (completed.get() || !dialog.isShowing) return
+                    updateSessionUi()
+                    mainHandler.postDelayed(this, 1200L)
                 }
             }
 
-            topBar.addView(titleView)
-            topBar.addView(doneBtn)
-            root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            root.addView(webView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-            dialog.setContentView(root)
-            dialog.setOnCancelListener {
-                runCatching { CookieManager.getInstance().flush() }
+            fun finishDialog() {
+                if (!completed.compareAndSet(false, true)) return
+                mainHandler.removeCallbacks(sessionPoller)
+                runCatching { cookieManager.flush() }
+                if (isX) syncXDomainCookies()
                 val cookieFile = exportAllCookiesToNetscapeFile()
                 val hasCookies = hasPlatformCookies(platform)
+                closePopupOverlay()
                 runCatching {
                     webView.stopLoading()
+                    webView.webViewClient = WebViewClient()
+                    webView.webChromeClient = null
                     webView.destroy()
+                }
+                runCatching {
+                    if (dialog.isShowing) dialog.dismiss()
                 }
                 onDone(
                     mapOf(
@@ -1327,8 +1391,270 @@ class WebViewMediaSniffer(private val context: Context) {
                 )
             }
 
+            reloadBtn.setOnClickListener {
+                if (isX) {
+                    val logged = updateSessionUi()
+                    val current = webView.url.orEmpty().lowercase()
+                    if (logged || current.isBlank() || current == "about:blank" || current.contains("/x/migrate")) {
+                        webView.loadUrl("https://x.com/home")
+                    } else {
+                        webView.reload()
+                    }
+                } else {
+                    webView.reload()
+                }
+            }
+
+            doneBtn.setOnClickListener { finishDialog() }
+
+            // Handle OAuth popups (Google / Apple Sign-In, X 2FA) preserving window.opener!
+            webView.webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    closePopupOverlay()
+
+                    val popupWv = WebView(activity)
+                    applyLoginWebSettings(popupWv)
+
+                    val popupOverlay = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundColor(Color.parseColor("#090D16"))
+                    }
+                    val popupBar = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(24, 14, 18, 14)
+                        setBackgroundColor(Color.parseColor("#1E293B"))
+                    }
+                    val popupTitle = TextView(activity).apply {
+                        text = "Verifikasi Login"
+                        setTextColor(Color.WHITE)
+                        textSize = 13.5f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val popupCloseBtn = Button(activity).apply {
+                        text = "Tutup"
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.parseColor("#475569"))
+                        textSize = 12f
+                        setOnClickListener {
+                            closePopupOverlay()
+                            updateSessionUi()
+                        }
+                    }
+                    popupBar.addView(popupTitle)
+                    popupBar.addView(popupCloseBtn)
+                    popupOverlay.addView(
+                        popupBar,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
+                    popupOverlay.addView(
+                        popupWv,
+                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+                    )
+
+                    popupWv.webChromeClient = object : WebChromeClient() {
+                        override fun onCloseWindow(window: WebView?) {
+                            closePopupOverlay()
+                            updateSessionUi()
+                            if (isX && hasPlatformCookies("x")) {
+                                mainHandler.postDelayed({
+                                    if (!completed.get() && dialog.isShowing) {
+                                        webView.loadUrl("https://x.com/home")
+                                    }
+                                }, 600L)
+                            }
+                        }
+                    }
+                    popupWv.webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            v: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val u = request?.url?.toString() ?: return false
+                            return !u.startsWith("http://") && !u.startsWith("https://")
+                        }
+
+                        override fun onPageFinished(v: WebView?, url: String?) {
+                            super.onPageFinished(v, url)
+                            updateSessionUi()
+                        }
+                    }
+
+                    activePopupWebView = popupWv
+                    activePopupOverlay = popupOverlay
+                    webContainer.addView(
+                        popupOverlay,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                    transport.webView = popupWv
+                    resultMsg.sendToTarget()
+                    return true
+                }
+            }
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val u = request?.url?.toString() ?: return false
+                    if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                        // Prevent X app deep links (twitter://, x://, intent://) from stranding
+                        // the WebView on a white redirect screen after login!
+                        if (isX && (u.startsWith("twitter://") || u.startsWith("x://") || u.startsWith("intent://"))) {
+                            mainHandler.post {
+                                if (!completed.get() && dialog.isShowing) {
+                                    updateSessionUi()
+                                    view?.loadUrl("https://x.com/home")
+                                }
+                            }
+                        }
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                    super.onPageFinished(view, loadedUrl)
+                    if (completed.get()) return
+                    val logged = updateSessionUi()
+
+                    // Auto-recover post-login blank white screen on X (e.g. stalled SPA / migrate redirect)
+                    if (isX && blankRecoveryCount < 2) {
+                        val lowerUrl = loadedUrl.orEmpty().lowercase()
+                        mainHandler.postDelayed({
+                            if (completed.get() || !dialog.isShowing) return@postDelayed
+                            val nowLogged = updateSessionUi() || logged
+                            webView.evaluateJavascript(
+                                "(function(){var t=(document.body&&document.body.innerText||'').trim().length;var inp=document.querySelectorAll('input,button').length;return t+':'+inp;})()",
+                            ) { res ->
+                                if (completed.get() || !dialog.isShowing) return@evaluateJavascript
+                                val cleaned = res?.replace("\"", "").orEmpty()
+                                val parts = cleaned.split(':')
+                                val textLen = parts.getOrNull(0)?.toIntOrNull() ?: 1
+                                val ctrlCount = parts.getOrNull(1)?.toIntOrNull() ?: 1
+                                val isBlankDom = textLen == 0 && ctrlCount == 0
+                                if (isBlankDom && blankRecoveryCount < 2) {
+                                    blankRecoveryCount++
+                                    if (nowLogged || lowerUrl.contains("/x/migrate") || lowerUrl.contains("/home")) {
+                                        webView.loadUrl("https://x.com/home")
+                                    } else if (lowerUrl.contains("x.com") || lowerUrl.contains("twitter.com")) {
+                                        webView.loadUrl("https://x.com/i/flow/login")
+                                    }
+                                }
+                            }
+                        }, 1800L)
+                    }
+                }
+            }
+
+            topBar.addView(titleCol)
+            val btnGap = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = 12
+            }
+            topBar.addView(reloadBtn, btnGap)
+            topBar.addView(doneBtn)
+
+            webContainer.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+
+            root.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            root.addView(webContainer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            dialog.setContentView(root)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    when {
+                        activePopupWebView != null -> {
+                            if (activePopupWebView!!.canGoBack()) {
+                                activePopupWebView!!.goBack()
+                            } else {
+                                closePopupOverlay()
+                            }
+                            true
+                        }
+                        webView.canGoBack() -> {
+                            webView.goBack()
+                            true
+                        }
+                        else -> {
+                            finishDialog()
+                            true
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            dialog.setOnCancelListener { finishDialog() }
+
             dialog.show()
+            updateSessionUi()
             webView.loadUrl(targetUrl)
+            mainHandler.postDelayed(sessionPoller, 1200L)
+        }
+    }
+
+    /**
+     * X/Twitter login may write `auth_token` / `ct0` / `twid` on `twitter.com`,
+     * `mobile.x.com`, or `x.com` depending on redirect path. Mirrors any auth
+     * cookies onto `https://x.com` so both `hasPlatformCookies("x")` and the
+     * profile `/media` scraper always use the authenticated session.
+     */
+    private fun syncXDomainCookies() {
+        runCatching {
+            val cm = CookieManager.getInstance()
+            val xSources = listOf(
+                "https://x.com",
+                "https://www.x.com",
+                "https://mobile.x.com",
+                "https://api.x.com",
+                "https://twitter.com",
+                "https://www.twitter.com",
+                "https://mobile.twitter.com",
+            )
+            val xExisting = cm.getCookie("https://x.com").orEmpty()
+            val merged = LinkedHashMap<String, String>()
+            for (src in xSources) {
+                val raw = cm.getCookie(src).orEmpty()
+                if (raw.isBlank()) continue
+                for (pair in raw.split(";")) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = pair.substring(0, eq).trim()
+                    val v = pair.substring(eq + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty()) {
+                        merged[k] = v
+                    }
+                }
+            }
+            val authKeys = listOf("auth_token", "ct0", "twid", "kdt", "att")
+            var wroteAny = false
+            for (k in authKeys) {
+                val v = merged[k] ?: continue
+                if (!xExisting.contains("$k=$v")) {
+                    cm.setCookie("https://x.com", "$k=$v; Domain=.x.com; Path=/; Secure")
+                    wroteAny = true
+                }
+            }
+            if (wroteAny) cm.flush()
         }
     }
 
@@ -1353,9 +1679,20 @@ class WebViewMediaSniffer(private val context: Context) {
                 c.contains("sessionid=") || c.contains("sid_tt=") || c.contains("tt_chain_token=")
             }
             "x", "twitter" -> {
-                val c = cm.getCookie("https://x.com").orEmpty() + "; " +
-                    cm.getCookie("https://twitter.com").orEmpty()
-                c.contains("auth_token=") || c.contains("twid=")
+                val allX = listOf(
+                    "https://x.com",
+                    "https://www.x.com",
+                    "https://mobile.x.com",
+                    "https://api.x.com",
+                    "https://twitter.com",
+                    "https://www.twitter.com",
+                    "https://mobile.twitter.com",
+                ).joinToString("; ") { cm.getCookie(it).orEmpty() }
+                val hasAuth = Regex("(?:^|;\\s*)auth_token=[^;\\s]+").containsMatchIn(allX)
+                val hasTwid = Regex("(?:^|;\\s*)twid=[^;\\s]+").containsMatchIn(allX)
+                val hasCt0AndKdt = Regex("(?:^|;\\s*)ct0=[^;\\s]+").containsMatchIn(allX) &&
+                    Regex("(?:^|;\\s*)kdt=[^;\\s]+").containsMatchIn(allX)
+                hasAuth || hasTwid || hasCt0AndKdt
             }
             else -> false
         }
@@ -1386,7 +1723,14 @@ class WebViewMediaSniffer(private val context: Context) {
                 merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
             } else if (url.contains("x.com", ignoreCase = true) || url.contains("twitter.com", ignoreCase = true)) {
                 val merged = LinkedHashMap<String, String>()
-                for (src in listOf("https://x.com", "https://twitter.com", url)) {
+                for (src in listOf(
+                    "https://x.com",
+                    "https://www.x.com",
+                    "https://mobile.x.com",
+                    "https://twitter.com",
+                    "https://mobile.twitter.com",
+                    url,
+                )) {
                     val raw = cm.getCookie(src).orEmpty()
                     if (raw.isBlank()) continue
                     for (pair in raw.split(";")) {
@@ -1424,7 +1768,11 @@ class WebViewMediaSniffer(private val context: Context) {
                 ".tiktok.com" to "https://www.tiktok.com",
                 ".youtube.com" to "https://www.youtube.com",
                 ".x.com" to "https://x.com",
+                ".x.com" to "https://mobile.x.com",
+                ".x.com" to "https://twitter.com",
                 ".twitter.com" to "https://x.com",
+                ".twitter.com" to "https://twitter.com",
+                ".twitter.com" to "https://mobile.twitter.com",
                 ".facebook.com" to "https://www.facebook.com",
                 ".pixiv.net" to "https://www.pixiv.net",
             )
